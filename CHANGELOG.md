@@ -7,6 +7,8 @@
   连接器 id（`wist-field-evidence`）。
 - 目的：数据面接入页要有第四条通道的地址与可复制配置；不再靠人记路径。
   老页面忽略这个键即可（加法）。
+- `GET /api/health` 的 `interfaces` 增加 `flows_read`（真读一次 `/internal/flows?limit=1`）：
+  探活结果里能看到流量读链路是否通（**空结果是 200**，不代表没数据）。
 
 ## 0.8.0 · 2026-11-28
 

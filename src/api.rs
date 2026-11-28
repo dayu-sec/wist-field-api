@@ -222,8 +222,9 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
         .map(|metrics| format!("{}/health", metrics.base_url.trim_end_matches('/')));
 
     // 并发探活：一个上游挂掉不该把另外两个的延迟一起拖长。
-    let (read_iface, write_iface, atlas_iface, metrics_iface, credentials_iface) = tokio::join!(
+    let (read_iface, flows_iface, write_iface, atlas_iface, metrics_iface, credentials_iface) = tokio::join!(
         probe_evidence_read(&state),
+        probe_flows(&state),
         probe_opt(
             &state.http,
             "evidence_write",
@@ -257,6 +258,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let metrics = source_from(&metrics_iface);
     let interfaces = vec![
         read_iface,
+        flows_iface,
         write_iface,
         atlas_iface,
         metrics_iface,
@@ -1116,6 +1118,61 @@ fn credentials_interface(state: &AppState) -> serde_json::Value {
 
 /// 读端点用**真读**探活（`limit=1`）：鉴权、租户/敏感度闸、PG 索引都会走到，
 /// 比只戳 `/healthz` 有意义——读端点挂了，证据页就是空的。
+/// 探活用**兜底租户**（单客户站点就是它；多客户站点能验证读链路即可）。
+fn probe_tenant(state: &AppState) -> String {
+    state
+        .config
+        .evidence
+        .default_tenant
+        .clone()
+        .or_else(|| state.config.evidence.allowed_tenants.first().cloned())
+        .unwrap_or_default()
+}
+
+/// 主机流记录的读链路：真读一次 `/internal/flows?limit=1`（鉴权 + 租户闸 + `flow_window` 查询）。
+/// 空结果是 200 —— 只采一端是公网的连接，零记录不是故障。
+async fn probe_flows(state: &AppState) -> serde_json::Value {
+    const COVERS: &str = "BFF → 证据服务：带服务身份真读一次 `GET /internal/flows?limit=1`，\
+覆盖鉴权、租户闸与 flow_window 查询。空结果是 200：只采一端是公网的连接，零记录不是故障。";
+    let url = format!(
+        "{}/internal/flows?limit=1",
+        state.config.evidence.base_url.trim_end_matches('/')
+    );
+    let started = std::time::Instant::now();
+    let probe_tenant = probe_tenant(state);
+    let result = state.evidence.flows(&probe_tenant, Some("limit=1")).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(response) if response.status.is_success() => entry(
+            "flows_read",
+            "流量读取",
+            COVERS,
+            Some(&url),
+            "ok",
+            None,
+            Some(latency_ms),
+        ),
+        Ok(response) => entry(
+            "flows_read",
+            "流量读取",
+            COVERS,
+            Some(&url),
+            "unavailable",
+            Some(format!("HTTP {}", response.status.as_u16())),
+            Some(latency_ms),
+        ),
+        Err(err) => entry(
+            "flows_read",
+            "流量读取",
+            COVERS,
+            Some(&url),
+            "unavailable",
+            Some(truncate(&err)),
+            Some(latency_ms),
+        ),
+    }
+}
+
 async fn probe_evidence_read(state: &AppState) -> serde_json::Value {
     const COVERS: &str = "BFF → 证据服务：带服务身份真读一次 `GET /internal/evidence?limit=1`，\
 覆盖鉴权、租户与敏感度闸、PG 索引。这一条挂了，证据页就是空的。";
@@ -1124,14 +1181,7 @@ async fn probe_evidence_read(state: &AppState) -> serde_json::Value {
         state.config.evidence.base_url.trim_end_matches('/')
     );
     let started = std::time::Instant::now();
-    // 探活用**兜底租户**（单客户站点就是它；多客户站点能验证读链路即可）。
-    let probe_tenant = state
-        .config
-        .evidence
-        .default_tenant
-        .clone()
-        .or_else(|| state.config.evidence.allowed_tenants.first().cloned())
-        .unwrap_or_default();
+    let probe_tenant = probe_tenant(state);
     let result = state.evidence.list(&probe_tenant, Some("limit=1")).await;
     let latency_ms = started.elapsed().as_millis() as u64;
     match result {

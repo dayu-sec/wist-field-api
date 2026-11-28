@@ -501,7 +501,7 @@ async fn health_reports_unconfigured_domains() {
     // 接口可用性：读端点探的是一次**真实读**（鉴权 + PG 索引都会走到），
     // 写端点与 atlas 没配地址时显式 `not_configured`。
     let interfaces = body["interfaces"].as_array().expect("interfaces array");
-    assert_eq!(interfaces.len(), 5, "{body}");
+    assert_eq!(interfaces.len(), 6, "{body}");
     assert_eq!(interfaces[0]["id"], "evidence_read");
     assert_eq!(interfaces[0]["status"], "ok", "{body}");
     assert!(interfaces[0]["latency_ms"].is_u64());
@@ -512,15 +512,22 @@ async fn health_reports_unconfigured_domains() {
         format!("{base}/internal/evidence?limit=1")
     );
     assert!(!interfaces[0]["covers"].as_str().unwrap_or("").is_empty());
-    assert_eq!(interfaces[1]["id"], "evidence_write");
-    assert_eq!(interfaces[1]["status"], "not_configured");
-    assert_eq!(interfaces[2]["id"], "atlas");
+    // 流量读取：与证据读同一套真读探针（空结果是 200，不代表故障）。
+    assert_eq!(interfaces[1]["id"], "flows_read");
+    assert_eq!(interfaces[1]["status"], "ok", "{body}");
+    assert_eq!(
+        interfaces[1]["url"],
+        format!("{base}/internal/flows?limit=1")
+    );
+    assert_eq!(interfaces[2]["id"], "evidence_write");
     assert_eq!(interfaces[2]["status"], "not_configured");
-    assert_eq!(interfaces[3]["id"], "metrics");
+    assert_eq!(interfaces[3]["id"], "atlas");
     assert_eq!(interfaces[3]["status"], "not_configured");
-    // 凭据：ingress 模式不参与认证，但条目要在，页面才知道这一域存在。
-    assert_eq!(interfaces[4]["id"], "credentials");
+    assert_eq!(interfaces[4]["id"], "metrics");
     assert_eq!(interfaces[4]["status"], "not_configured");
+    // 凭据：ingress 模式不参与认证，但条目要在，页面才知道这一域存在。
+    assert_eq!(interfaces[5]["id"], "credentials");
+    assert_eq!(interfaces[5]["status"], "not_configured");
 }
 
 #[tokio::test]
