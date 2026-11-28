@@ -372,6 +372,27 @@ async fn integration(
         })
     });
 
+    // 主机流记录：与证据**同一个写端口、不同路径**（`flow_window` 天分区表）。
+    // 客户归属由 OML 的 `read(tenant_id)` 带出来（不经网关补字段）。
+    let flows = json!({
+        "write_url": format!("{sink_base}/internal/flows"),
+        "auth": "none",
+        // 只有两个字段：`cust_id`（= 租户）与 `body`（`wist.host_flow/v1` 的 JSON 文本）。
+        "customer": tenant,
+        "record": [{
+            "cust_id": tenant,
+            "body": "{\"record_schema\":\"wist.host_flow/v1\",…}",
+        }],
+        // 证据服务侧的上限：超了整批 400（不截断）。
+        "limits": {
+            "records_per_request": 4096,
+            "body_bytes_per_request": 4 * 1024 * 1024,
+        },
+        // 站点侧接法：**复用**证据连接器，只覆盖 endpoint / batch_size——
+        // 不为流记录另建一个连接器（能力相同，另建只会多一份漂移面）。
+        "connector": "wist-field-evidence",
+    });
+
     Json(json!({
         "evidence": {
             "write_url": write_url,
@@ -387,6 +408,8 @@ async fn integration(
         },
         // 资产拓扑写端点：只有两个字段（证据服务的 `cmd_id` 是它自己的幂等键）。
         "atlas": atlas,
+        // 主机流记录写端点：与证据同一端口、`/internal/flows` 路径。
+        "flows": flows,
         // 运行指标写端点：同样是**数据面视角**。
         // 没配 `[metrics] write_url` 时为 null —— 不编造占位地址。
         "metrics": metrics,

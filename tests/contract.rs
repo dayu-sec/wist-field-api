@@ -580,6 +580,17 @@ async fn integration_page_shows_the_sink_contract() {
     assert_eq!(body["evidence"]["record"]["cust_id"], "t-001");
     assert_eq!(body["evidence"]["record"]["cmd_id"], "cmd-20261105-001");
 
+    // 主机流记录：同一写端口、不同路径；两字段（cust_id + body），复用证据连接器。
+    assert_eq!(
+        body["flows"]["write_url"],
+        "http://10.0.0.5:18800/internal/flows"
+    );
+    assert_eq!(body["flows"]["auth"], "none");
+    assert_eq!(body["flows"]["customer"], "t-001");
+    assert_eq!(body["flows"]["record"][0]["cust_id"], "t-001");
+    assert_eq!(body["flows"]["limits"]["records_per_request"], 4096);
+    assert_eq!(body["flows"]["connector"], "wist-field-evidence");
+
     // 接入页不再下发连接器定义：统一复用现成的 `http_sink`，BFF 只给环境变量。
     assert!(body["warp_parse"]["connector"].is_null());
     assert!(body["warp_parse"]["sink_group"].is_null());

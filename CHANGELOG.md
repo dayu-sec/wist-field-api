@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 0.8.1 · 2026-11-29
+
+- **`GET /api/integration` 增加 `flows` 段**（主机流记录）：写端点 `<sink>/internal/flows`、
+  两字段 `{cust_id, body}`、证据服务侧的批量上限（4096 条 / 4 MiB）、以及站点侧应复用的
+  连接器 id（`wist-field-evidence`）。
+- 目的：数据面接入页要有第四条通道的地址与可复制配置；不再靠人记路径。
+  老页面忽略这个键即可（加法）。
+
 ## 0.8.0 · 2026-11-28
 
 ### 新增（主机流记录查询的浏览器面：`GET /api/flows`、`GET /api/flows/peers`）
