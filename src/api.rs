@@ -386,10 +386,15 @@ async fn integration(
             "body": "{\"record_schema\":\"wist.host_flow/v1\",…}",
         }],
         // 证据服务侧的上限：超了整批 400（不截断）。
+        // 与 `wist-evidence` 的 `MAX_RECORDS_PER_WRITE` / `FLOW_MAX_BODY_BYTES` 同值 ——
+        // 那边改了这里也要改（页面只展示，不承担校验）。
         "limits": {
             "records_per_request": 4096,
             "body_bytes_per_request": 4 * 1024 * 1024,
         },
+        // 建议的分组批量：一拍 64 条（太大则一批失败丢得多；file sink 是底账）。
+        // 页面用它生成可复制片段，避免在前端另写一个数字。
+        "suggested_batch_size": 64,
         // 站点侧接法：**复用**证据连接器，只覆盖 endpoint / batch_size——
         // 不为流记录另建一个连接器（能力相同，另建只会多一份漂移面）。
         "connector": "wist-field-evidence",
@@ -1152,15 +1157,24 @@ async fn probe_flows(state: &AppState) -> serde_json::Value {
             None,
             Some(latency_ms),
         ),
-        Ok(response) => entry(
-            "flows_read",
-            "流量读取",
-            COVERS,
-            Some(&url),
-            "unavailable",
-            Some(format!("HTTP {}", response.status.as_u16())),
-            Some(latency_ms),
-        ),
+        Ok(response) => {
+            // 404 是租户闸 / scope 闸的**统一答案**（不区分「不存在」与「不能看」）；
+            // 这里给一句提示，免得现场把它当成「流量功能没上」。
+            let hint = if response.status == reqwest::StatusCode::NOT_FOUND {
+                "（租户不在调用方集合内，或缺少 evidence:read scope）"
+            } else {
+                ""
+            };
+            entry(
+                "flows_read",
+                "流量读取",
+                COVERS,
+                Some(&url),
+                "unavailable",
+                Some(format!("HTTP {}{hint}", response.status.as_u16())),
+                Some(latency_ms),
+            )
+        }
         Err(err) => entry(
             "flows_read",
             "流量读取",

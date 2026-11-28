@@ -596,6 +596,11 @@ async fn integration_page_shows_the_sink_contract() {
     assert_eq!(body["flows"]["customer"], "t-001");
     assert_eq!(body["flows"]["record"][0]["cust_id"], "t-001");
     assert_eq!(body["flows"]["limits"]["records_per_request"], 4096);
+    assert_eq!(
+        body["flows"]["limits"]["body_bytes_per_request"],
+        4 * 1024 * 1024
+    );
+    assert_eq!(body["flows"]["suggested_batch_size"], 64);
     assert_eq!(body["flows"]["connector"], "wist-field-evidence");
 
     // 接入页不再下发连接器定义：统一复用现成的 `http_sink`，BFF 只给环境变量。
