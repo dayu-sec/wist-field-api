@@ -105,6 +105,35 @@ impl EvidenceClient {
         self.send(Method::GET, &path, tenant).await
     }
 
+    /// 主机流记录的时间倒序查询（证据读口的 `/internal/flows`）。
+    ///
+    /// 筛选参数（`host_id/since/until/peer/direction/protocol/limit/cursor`）由上游校验，
+    /// BFF 不重复实现一套同义校验 —— 两端各自实现会漂成两套口径。
+    pub async fn flows(
+        &self,
+        tenant: &str,
+        query: Option<&str>,
+    ) -> Result<UpstreamResponse, String> {
+        let path = match query.filter(|value| !value.is_empty()) {
+            Some(query) => format!("/internal/flows?{query}"),
+            None => "/internal/flows".to_string(),
+        };
+        self.send(Method::GET, &path, tenant).await
+    }
+
+    /// 「谁连过这个地址」（上游的 `/internal/flows/peers`）。
+    pub async fn flow_peers(
+        &self,
+        tenant: &str,
+        query: Option<&str>,
+    ) -> Result<UpstreamResponse, String> {
+        let path = match query.filter(|value| !value.is_empty()) {
+            Some(query) => format!("/internal/flows/peers?{query}"),
+            None => "/internal/flows/peers".to_string(),
+        };
+        self.send(Method::GET, &path, tenant).await
+    }
+
     pub async fn get(&self, tenant: &str, key: &str) -> Result<UpstreamResponse, String> {
         self.send(Method::GET, &format!("/internal/evidence/{key}"), tenant)
             .await

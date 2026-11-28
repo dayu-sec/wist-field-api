@@ -89,6 +89,16 @@ async fn stub_content(Path(artifact_id): Path<String>) -> axum::Json<Value> {
     axum::Json(json!({ "artifact_id": artifact_id, "body": "original-report" }))
 }
 
+/// 流记录查询的桩：回显收到的 query 与身份头（断言「转了什么、带了谁」）。
+async fn stub_flows(headers: HeaderMap, RawQuery(query): RawQuery) -> axum::Json<Value> {
+    axum::Json(json!({
+        "rows": [],
+        "next_cursor": null,
+        "seen_query": query,
+        "seen_tenant": headers.get("x-evidence-tenant").and_then(|v| v.to_str().ok()),
+    }))
+}
+
 /// VictoriaMetrics 的 `/api/v1/query` 桩：按 PromQL 的形状回不同结果。
 ///
 /// 真实 VM 的响应形状就是 `{data:{result:[{metric:{…}, value:[ts,"v"]}]}}`；
@@ -212,6 +222,8 @@ async fn spawn_stub_full(healthz_body: Value, vm_labels: Vec<String>) -> String 
             }),
         )
         .route("/internal/evidence", get(stub_list))
+        .route("/internal/flows", get(stub_flows))
+        .route("/internal/flows/peers", get(stub_flows))
         .route(
             "/internal/evidence/{artifact_id}",
             get(stub_get).post(stub_presign),
@@ -306,6 +318,43 @@ async fn list_filter_by_command_id_is_passed_through() {
     assert_eq!(status, StatusCode::OK, "{body}");
     // 命令 id 是页面上的主筛选位：BFF 必须原样透传给证据服务。
     assert_eq!(body["seen_query"], "cmd_id=cmd-filter-1");
+}
+
+#[tokio::test]
+async fn flow_queries_reach_the_evidence_read_port() {
+    let base = spawn_stub().await;
+    let app = api::router(state(config(base, AuthMode::Ingress)));
+
+    let request = Request::builder()
+        .uri("/api/flows?host_id=host-1&limit=2")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 浏览器传的筛选参数原样到上游；客户走 BFF 自己的身份头。
+    assert_eq!(body["seen_query"], "host_id=host-1&limit=2");
+    assert_eq!(body["seen_tenant"], "t-001");
+
+    // `tenant` 先拆出来校验：越界客户与证据接口同一道闸。
+    let request = Request::builder()
+        .uri("/api/flows?tenant=t-999&host_id=host-1")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "tenant_not_allowed");
+
+    let request = Request::builder()
+        .uri("/api/flows/peers?addr=1.1.1.1")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["seen_query"], "addr=1.1.1.1");
+    assert_eq!(body["seen_tenant"], "t-001");
 }
 
 #[tokio::test]
@@ -409,6 +458,8 @@ async fn evidence_openapi_describes_the_browser_facing_read_surface() {
         "/api/evidence/{cmd_id}",
         "/api/evidence/{cmd_id}:presign",
         "/api/evidence/{cmd_id}/content",
+        "/api/flows",
+        "/api/flows/peers",
     ] {
         assert!(body["paths"].get(path).is_some(), "missing {path}: {body}");
     }

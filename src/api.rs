@@ -63,6 +63,10 @@ pub fn router(state: AppState) -> Router {
         // 所以令牌校验与其它 `/api/*` 是同一道门（不再从 nginx 直连 atlas）。
         // 只放 GET：atlas 的写端点是同一监听的 `/internal/atlas`（POST），浏览器不该碰得到。
         .route("/api/atlas/{*rest}", get(proxy_atlas))
+        // 主机流记录：只读查询，经证据读口的 `/internal/flows*`（写在数据面直投，不经 BFF）。
+        // 静态段声明在前，与上方证据路由同一顺序约定。
+        .route("/api/flows", get(list_flows))
+        .route("/api/flows/peers", get(list_flow_peers))
         .route(
             "/api/evidence/{cmd_id}",
             get(get_evidence).post(presign_evidence),
@@ -457,6 +461,53 @@ async fn list_evidence(
     };
     let query = Some(rest).filter(|raw| !raw.is_empty());
     match state.evidence.list(&tenant, query.as_deref()).await {
+        Ok(response) => passthrough(response),
+        Err(err) => upstream_failed(err),
+    }
+}
+
+/// `GET /api/flows?...`：主机流记录查询（透传证据读口的 `/internal/flows`）。
+///
+/// 客户闸与 `/api/evidence` 完全同一套：`tenant` 先拆出来校验，**其余参数原样转发**
+/// —— 筛选与翻页的定义在上游，BFF 不维护第二份（两套同名校验只会漂）。
+async fn list_flows(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let principal = match authorize_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(response) => return *response,
+    };
+    let (requested, rest) = split_tenant(query.as_deref().unwrap_or(""));
+    let tenant = match resolve_tenant(&state, &principal, requested.as_deref()) {
+        Ok(tenant) => tenant,
+        Err(err) => return tenant_error(err),
+    };
+    let query = Some(rest).filter(|raw| !raw.is_empty());
+    match state.evidence.flows(&tenant, query.as_deref()).await {
+        Ok(response) => passthrough(response),
+        Err(err) => upstream_failed(err),
+    }
+}
+
+/// `GET /api/flows/peers?addr=&since=&until=`：谁连过这个地址。
+async fn list_flow_peers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let principal = match authorize_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(response) => return *response,
+    };
+    let (requested, rest) = split_tenant(query.as_deref().unwrap_or(""));
+    let tenant = match resolve_tenant(&state, &principal, requested.as_deref()) {
+        Ok(tenant) => tenant,
+        Err(err) => return tenant_error(err),
+    };
+    let query = Some(rest).filter(|raw| !raw.is_empty());
+    match state.evidence.flow_peers(&tenant, query.as_deref()).await {
         Ok(response) => passthrough(response),
         Err(err) => upstream_failed(err),
     }

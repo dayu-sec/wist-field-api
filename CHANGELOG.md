@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 0.8.0 · 2026-11-28
+
+### 新增（主机流记录查询的浏览器面：`GET /api/flows`、`GET /api/flows/peers`）
+
+- 两条只读接口，原样代理到证据读口的 `/internal/flows`、`/internal/flows/peers`
+  （写在数据面直投，不经 BFF）。
+- 客户闸与 `/api/evidence` 同一套：`tenant` 先拆出来校验（越界 403 `tenant_not_allowed`、
+  多客户未指定 400 `tenant_required`），浏览器传的值不直接透传。
+- 筛选与翻页参数不在 BFF 重复实现：定义在证据服务，两边各写一套同名校验只会漂。
+- `/api/evidence/openapi.json` 同步补上这两条路径与 `FlowRow` / `FlowListPage` / `FlowPeerRow`：
+  「接口可用性」页渲染的就是这份清单，不补就是页面自己少报了两个接口。
+
 ## 0.7.7 · 2026-11-15
 
 - **`GET /api/ingest/stats` 改成「累计 + 最后一次」，可秒级轮询**：数据面的累计量由

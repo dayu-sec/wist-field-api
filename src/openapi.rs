@@ -143,10 +143,97 @@ pub fn evidence() -> Value {
                             "description": "`false`（本地文件存储）时正文只能走 BFF 代理读。"
                         }
                     }
+                },
+                "FlowRow": {
+                    "type": "object",
+                    "description": "一个五元组窗口的聚合值（`wist.host_flow/v1`）。方向是相对主机的。",
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "host_name": { "type": ["string", "null"] },
+                        "ifname": { "type": "string", "description": "观测到这条流的网卡（唯一键的一部分）。" },
+                        "direction": { "type": "string", "enum": ["in", "out"] },
+                        "protocol": { "type": "string", "enum": ["1", "6", "17", "58"] },
+                        "srcaddr": { "type": "string" },
+                        "srcport": { "type": "string", "description": "ICMP / ICMPv6 固定是 `0`（没有端口）。" },
+                        "dstaddr": { "type": "string" },
+                        "dstport": { "type": "string", "description": "ICMP / ICMPv6 固定是 `0`（没有端口）。" },
+                        "icmp_type": { "type": ["string", "null"], "description": "仅 ICMP / ICMPv6。" },
+                        "icmp_code": { "type": ["string", "null"], "description": "仅 ICMP / ICMPv6。" },
+                        "window_start": { "type": "string", "format": "date-time" },
+                        "window_seconds": { "type": "integer" },
+                        "packets": { "type": "integer" },
+                        "bytes": { "type": "integer" },
+                        "truncated": { "type": "boolean", "description": "采集侧窗口被截断，计数偏低。" },
+                        "partial": { "type": "boolean", "description": "本窗口只覆盖了一部分。" },
+                        "partial_reason": { "type": ["string", "null"] }
+                    }
+                },
+                "FlowListPage": {
+                    "type": "object",
+                    "properties": {
+                        "rows": { "type": "array", "items": { "$ref": "#/components/schemas/FlowRow" } },
+                        "next_cursor": { "type": ["string", "null"] }
+                    }
+                },
+                "FlowPeerRow": {
+                    "type": "object",
+                    "description": "一台主机与某个对端地址的汇总：入站看 `srcaddr`、出站看 `dstaddr`。",
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "host_name": { "type": ["string", "null"] },
+                        "flows_in": { "type": "integer" },
+                        "bytes_in": { "type": "integer" },
+                        "flows_out": { "type": "integer" },
+                        "bytes_out": { "type": "integer" }
+                    }
                 }
             }
         },
         "paths": {
+            "/api/flows": {
+                "get": {
+                    "summary": "主机流记录（按时间倒序）",
+                    "description": "透传证据读口的 `/internal/flows`。方向相对主机（`out` = 主机外发）。\
+                                    口径：只采一端是公网的连接，所以「持续零记录」是正常结果，不是采集故障。",
+                    "tags": ["主机流量"],
+                    "parameters": [
+                        { "name": "host_id", "in": "query", "required": false, "description": "只看这台主机；留空为全部。", "schema": { "type": "string" } },
+                        { "name": "peer", "in": "query", "required": false, "description": "对端地址：源 / 宿任一侧命中（必须是 IP）。", "schema": { "type": "string" } },
+                        { "name": "direction", "in": "query", "required": false, "schema": { "type": "string", "enum": ["in", "out"] } },
+                        { "name": "protocol", "in": "query", "required": false, "schema": { "type": "string", "enum": ["1", "6", "17", "58"] } },
+                        { "name": "since", "in": "query", "required": false, "description": "RFC 3339；缺省 `until - 1h`。", "schema": { "type": "string", "format": "date-time" } },
+                        { "name": "until", "in": "query", "required": false, "description": "RFC 3339，半开区间上界；缺省现在。窗最长 31 天。", "schema": { "type": "string", "format": "date-time" } },
+                        { "name": "limit", "in": "query", "required": false, "description": "每页条数，缺省 500，最大 5000。", "schema": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 500 } },
+                        { "name": "cursor", "in": "query", "required": false, "description": "上一页返回的 `next_cursor`。", "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": json_response("窗口记录页", "FlowListPage"),
+                        "400": error_response("参数不对（`flow_query_invalid`）"),
+                        "401": error_response("令牌缺失 / 过期 / 被撤销"),
+                        "404": error_response("该客户没有流数据或调用方无流量读权限"),
+                        "502": error_response("证据服务不可用（`field_upstream_failed`）")
+                    }
+                }
+            },
+            "/api/flows/peers": {
+                "get": {
+                    "summary": "谁连过这个地址",
+                    "description": "按对端 IP 汇总：对端是源算入站、是宿算出站，按字节总和倒序。",
+                    "tags": ["主机流量"],
+                    "parameters": [
+                        { "name": "addr", "in": "query", "required": true, "description": "对端 IP（必须是合法地址）。", "schema": { "type": "string" } },
+                        { "name": "since", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
+                        { "name": "until", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
+                        { "name": "limit", "in": "query", "required": false, "description": "最多多少台主机，缺省 / 上限 200。", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 200 } }
+                    ],
+                    "responses": {
+                        "200": { "description": "按主机汇总", "content": { "application/json": { "schema": { "type": "object", "properties": { "hosts": { "type": "array", "items": { "$ref": "#/components/schemas/FlowPeerRow" } } } } } } },
+                        "400": error_response("缺少 / 非法的 `addr`（`flow_query_invalid`）"),
+                        "401": error_response("令牌缺失 / 过期 / 被撤销"),
+                        "502": error_response("证据服务不可用（`field_upstream_failed`）")
+                    }
+                }
+            },
             "/api/evidence": {
                 "get": {
                     "summary": "列出可见的证据（按时间倒序）",
