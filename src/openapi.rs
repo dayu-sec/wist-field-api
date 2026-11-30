@@ -201,6 +201,8 @@ pub fn evidence() -> Value {
                         { "name": "peer", "in": "query", "required": false, "description": "对端地址：源 / 宿任一侧命中（必须是 IP）。", "schema": { "type": "string" } },
                         { "name": "direction", "in": "query", "required": false, "schema": { "type": "string", "enum": ["in", "out"] } },
                         { "name": "protocol", "in": "query", "required": false, "schema": { "type": "string", "enum": ["1", "6", "17", "58"] } },
+                        { "name": "exclude", "in": "query", "required": false, "description": "逗号分隔的排除地址：源 / 宿任一侧命中就不返回。逐项校验，非法 IP 回 400。", "schema": { "type": "string" } },
+                        { "name": "bytes_gt", "in": "query", "required": false, "description": "字节下限：只返回 bytes 严格大于该值的行。非负整数，非法值回 400。", "schema": { "type": "integer", "minimum": 0 } },
                         { "name": "since", "in": "query", "required": false, "description": "RFC 3339；缺省 `until - 1h`。", "schema": { "type": "string", "format": "date-time" } },
                         { "name": "until", "in": "query", "required": false, "description": "RFC 3339，半开区间上界；缺省现在。窗最长 31 天。", "schema": { "type": "string", "format": "date-time" } },
                         { "name": "limit", "in": "query", "required": false, "description": "每页条数，缺省 500，最大 5000。", "schema": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 500 } },
