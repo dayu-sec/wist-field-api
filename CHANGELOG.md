@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 0.8.2 · 2026-11-30
+
+- `GET /api/flows` 的 OpenAPI 文档补上 `exclude`（逗号分隔的排除地址）与 `bytes_gt`
+  （字节下限，严格大于）两个参数。BFF 一直把这组 query 原样透传给证据读口，
+  行为不变 —— 改的是文档，让「接口说明」与真实契约一致（上游 `wist-evidence` 0.6.0 新增）。
+
 ## 0.8.1 · 2026-11-29
 
 - **`GET /api/integration` 增加 `flows` 段**（主机流记录）：写端点 `<sink>/internal/flows`、
