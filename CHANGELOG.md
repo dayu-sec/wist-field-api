@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 0.8.3 · 2026-12-03
+
+- 新增 `POST /api/atlas/hosts/{id}/retire` 代理：BFF 只放行这一条**显式写路由**，
+  主机 ID 按 UUID 形状校验；`/api/atlas/{*rest}` 仍然只允许 GET，atlas 的其它写面不暴露给浏览器。
+- 退役接口幂等；仍在被观测的主机会被 atlas 以 409 拒绝，BFF 原样透传状态码与响应体。
+
 ## 0.8.2 · 2026-11-30
 
 - `GET /api/flows` 的 OpenAPI 文档补上 `exclude`（逗号分隔的排除地址）与 `bytes_gt`

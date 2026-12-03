@@ -11,7 +11,7 @@ use axum::Router;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde_json::json;
 
 use crate::config::{AuthMode, Config};
@@ -63,6 +63,12 @@ pub fn router(state: AppState) -> Router {
         // 所以令牌校验与其它 `/api/*` 是同一道门（不再从 nginx 直连 atlas）。
         // 只放 GET：atlas 的写端点是同一监听的 `/internal/atlas`（POST），浏览器不该碰得到。
         .route("/api/atlas/{*rest}", get(proxy_atlas))
+        // 退役是唯一放行的 atlas 管理写动作：**显式路径**，不用通配，
+        // 也不把 `/api/atlas/{*rest}` 放宽成任意方法 —— 否则整个会写面都对浏览器开门。
+        .route(
+            "/api/atlas/hosts/{host_id}/retire",
+            post(proxy_atlas_retire),
+        )
         // 主机流记录：只读查询，经证据读口的 `/internal/flows*`（写在数据面直投，不经 BFF）。
         // 静态段声明在前，与上方证据路由同一顺序约定。
         .route("/api/flows", get(list_flows))
@@ -687,6 +693,91 @@ async fn proxy_atlas(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// 人工退役：`POST /api/atlas/hosts/{id}/retire` → atlas `POST /api/hosts/{id}/retire`。
+///
+/// 只开这一条显式写路由（不通配）：atlas 还有数据面写入口 `/internal/atlas`，
+/// 浏览器不应该碰到任何其它可写路径。退役本身是幂等的，重试不会产生第二次状态变更。
+async fn proxy_atlas_retire(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(host_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let principal = match authorize_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(response) => return *response,
+    };
+    let Some(atlas) = state.config.atlas.as_ref() else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "atlas_not_configured",
+            "this service has no atlas.base_url configured",
+        );
+    };
+    // 只允许 uuid 形状的 host id 上拼：Path 提取器不会给出 `/`，但白名单更直接。
+    if !is_uuid_like(&host_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid host id",
+        );
+    }
+
+    let tenant = match tenant_from_query(&state, &principal, query.as_deref()) {
+        Ok(tenant) => tenant,
+        Err(err) => return tenant_error(err),
+    };
+    let (_, rest_query) = split_tenant(query.as_deref().unwrap_or(""));
+
+    let mut url = format!(
+        "{}/api/hosts/{host_id}/retire",
+        atlas.base_url.trim_end_matches('/')
+    );
+    let mut parts: Vec<String> = Vec::new();
+    if !rest_query.is_empty() {
+        parts.push(rest_query);
+    }
+    parts.push(format!("tenant={}", urlencode_component(&tenant)));
+    url.push('?');
+    url.push_str(&parts.join("&"));
+
+    let mut request = state.http.post(&url);
+    if let Some(token) = atlas.auth_token.as_deref() {
+        request = request.bearer_auth(token);
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(err) => return upstream_failed(err.to_string()),
+    };
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let body = match response.bytes().await {
+        Ok(body) => body,
+        Err(err) => return upstream_failed(err.to_string()),
+    };
+    let mut response = (status, body).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/json")),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn is_uuid_like(value: &str) -> bool {
+    value.len() == 36
+        && value.matches('-').count() == 4
+        && value.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-')
 }
 
 async fn presign_evidence(
@@ -1328,6 +1419,25 @@ pub(crate) fn error_response(
         Json(json!({ "error": { "code": code, "message": message.into() } })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod retire_path_tests {
+    use super::is_uuid_like;
+
+    #[test]
+    fn retire_path_only_accepts_uuid_shaped_ids() {
+        assert!(is_uuid_like("33bab514-b838-24db-ed28-9f4aee735237"));
+    }
+
+    #[test]
+    fn retire_path_rejects_traversal_and_extra_segments() {
+        assert!(!is_uuid_like(".."));
+        assert!(!is_uuid_like("hosts/../internal"));
+        assert!(!is_uuid_like("33bab514b83824dbed289f4aee735237"));
+        assert!(!is_uuid_like("33bab514-b838-24db-ed28-9f4aee735237/extra"));
+        assert!(!is_uuid_like(""));
+    }
 }
 
 #[cfg(test)]
