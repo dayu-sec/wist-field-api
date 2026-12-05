@@ -112,6 +112,10 @@ async fn stub_vm_query(Query(params): Query<HashMap<String, String>>) -> axum::J
         ])
     } else if expr.contains("count_over_time") {
         json!([{ "metric": { "agent": "agent-a" }, "value": [1_700_000_000, "10"] }])
+    } else if expr.contains("system_network_internet_receive_bytes_total") {
+        json!([{ "metric": { "agent": "agent-a" }, "value": [1_700_000_000, "2048"] }])
+    } else if expr.contains("system_network_internet_transmit_bytes_total") {
+        json!([{ "metric": { "agent": "agent-a" }, "value": [1_700_000_000, "512"] }])
     } else if expr.contains("count by (agent)") {
         json!([{ "metric": { "agent": "agent-a" }, "value": [1_700_000_000, "42"] }])
     } else {
@@ -1609,4 +1613,15 @@ async fn single_customer_metrics_do_not_require_a_tenant_label() {
     let (status, body) = call(&app, operator_get("/api/metrics")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["agents"][0]["agent_id"], "agent-a");
+    // 公网出入：上游是计数器，BFF 按采样窗口换成字节/秒后再下发。
+    assert_eq!(
+        body["agents"][0]["host"]["internet_receive_bytes_per_second"].as_f64(),
+        Some(2048.0),
+        "{body}"
+    );
+    assert_eq!(
+        body["agents"][0]["host"]["internet_transmit_bytes_per_second"].as_f64(),
+        Some(512.0),
+        "{body}"
+    );
 }

@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.8.4 · 2026-12-05
+
+- `/api/metrics` 的主机侧新增 `internet_receive_bytes_per_second` /
+  `internet_transmit_bytes_per_second`：把 agentd 的公网出入计数器
+  （`system_network_internet_{receive,transmit}_bytes_total`）按采样窗口换成字节/秒，
+  与其它字段一样「单位由 BFF 换算好、页面不做算术」。
+- 口径：只含「一端是公网」的流量（eBPF 流采集）；流采集没跑或窗口内还没有
+  settled 样本时两个字段为 `null` —— 那是「未采集」，不是 0。
+- `wist-metrics` 依赖 0.13 → 0.23：这两条指标的 spec 只在 0.23 里有。
+
 ## 0.8.3 · 2026-12-03
 
 - 新增 `POST /api/atlas/hosts/{id}/retire` 代理：BFF 只放行这一条**显式写路由**，

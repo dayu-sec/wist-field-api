@@ -68,6 +68,13 @@ pub struct HostMetrics {
     /// 最紧张的挂载点（可能不是系统盘根分区），百分比。
     pub filesystem_usage_percent: Option<f64>,
     pub filesystem_mount: Option<String>,
+    /// 公网**入**向速率，字节/秒（采样窗口内的 `rate`）。
+    ///
+    /// 只含「一端是公网」的流量（eBPF 流采集口径）；流采集没跑、或窗口里还没有
+    /// settled 样本时没有序列，页面显示「未采集」而不是 0。
+    pub internet_receive_bytes_per_second: Option<f64>,
+    /// 公网**出**向速率，字节/秒。口径同 `internet_receive_bytes_per_second`。
+    pub internet_transmit_bytes_per_second: Option<f64>,
     pub uptime_seconds: Option<f64>,
     /// 采集到的进程数（`process_pid` 的序列数）。
     pub processes: Option<f64>,
@@ -623,6 +630,37 @@ fn names_for(facts: &[&str]) -> String {
         .join("|")
 }
 
+/// 计数器 → 速率表达式（单位/秒）。
+///
+/// `sum by (agent)` 抹掉 `device`（一台机可能多张网卡，页面只回答「这台机对公网跑多少」）。
+/// 窗口与页面其它读数的采样窗口一致，避免同一张卡上两个时间尺度。
+///
+/// **必须保留 `{...}` 选择器**：`scope_tenant` 靠逐 `{` 注入 `tenant_id`，
+/// 写成纯聚合（`sum(rate(m[5m]))`）就会绕过租户隔离。
+fn rate_expr(fact: &str, window: i64) -> Result<String, String> {
+    let name = spec_name(fact).ok_or_else(|| format!("指标目录里没有 {fact}"))?;
+    Ok(format!(
+        "sum by ({}) (rate({{__name__=\"{name}\"}}[{window}s]))",
+        label::AGENT
+    ))
+}
+
+/// 把「一条 rate 查询的结果」按 agent 落到主机字段上。
+fn apply_rate(
+    agents: &mut BTreeMap<String, AgentRow>,
+    items: &[Value],
+    apply: impl Fn(&mut HostMetrics, Option<f64>),
+) {
+    for item in items {
+        let Some(agent_id) = item["metric"][label::AGENT].as_str() else {
+            continue;
+        };
+        let row = agents.entry(agent_id.to_string()).or_default();
+        row.agent_id = agent_id.to_string();
+        apply(&mut row.host, scalar(item));
+    }
+}
+
 async fn collect_overview(
     http: &reqwest::Client,
     base_url: &str,
@@ -645,14 +683,25 @@ async fn collect_overview(
         agent_metric::CPU_RATIO,
         SAMPLE_WINDOW_SECONDS
     );
+    // 公网出入流量：上游是计数器（流采集的窗口累计，进程内单调递增），页面要看的是
+    // 「现在多大」，所以在这里换成速率 —— 与其它字段一致，「单位由 BFF 换算好，页面不做算术」。
+    //
+    // 两个方向**分开查**：VictoriaMetrics 的聚合结果不保留 `__name__`，
+    // `sum by (agent, __name__)` 会把进、出直接加在一起（实测）。
+    let internet_receive_expr =
+        rate_expr("host.net.internet_receive_bytes", SAMPLE_WINDOW_SECONDS)?;
+    let internet_transmit_expr =
+        rate_expr("host.net.internet_transmit_bytes", SAMPLE_WINDOW_SECONDS)?;
 
-    // 四个查询并发：页面的四块信息互不依赖，串行只会把首页拖慢四倍。
-    let (catalog, per_agent, values, host_values, samples) = tokio::join!(
+    // 七个查询并发：页面的各块信息互不依赖，串行只会把首页拖慢。
+    let (catalog, per_agent, values, host_values, samples, internet_receive, internet_transmit) = tokio::join!(
         query(http, base_url, &catalog_expr, tenant),
         query(http, base_url, &per_agent_expr, tenant),
         query(http, base_url, &self_metrics, tenant),
         query(http, base_url, &host_metrics, tenant),
         query(http, base_url, &samples_expr, tenant),
+        query(http, base_url, &internet_receive_expr, tenant),
+        query(http, base_url, &internet_transmit_expr, tenant),
     );
     // 任一失败就整页失败：半页数据比一句明确的报错更容易误导人。
     let mut catalog = catalog?;
@@ -660,6 +709,8 @@ async fn collect_overview(
     let values = values?;
     let host_values = host_values?;
     let samples = samples?;
+    let internet_receive = internet_receive?;
+    let internet_transmit = internet_transmit?;
 
     let mut entries: Vec<CatalogEntry> = catalog
         .drain(..)
@@ -820,6 +871,14 @@ async fn collect_overview(
         }
     }
 
+    // 公网出入速率：结果里只剩 `agent`（`device` 已被 `sum by` 抹掉）。
+    apply_rate(&mut agents, &internet_receive, |host, value| {
+        host.internet_receive_bytes_per_second = value;
+    });
+    apply_rate(&mut agents, &internet_transmit, |host, value| {
+        host.internet_transmit_bytes_per_second = value;
+    });
+
     let (business, unassigned_agents) = business_rows(business, &agents);
 
     Ok(json!({
@@ -919,7 +978,9 @@ fn memory_used(host: &HostMetrics) -> Option<f64> {
 ///
 /// 为什么要在这里做：指标和证据一样按客户隔离，但它们都落在**同一个 VM** 里，
 /// 唯一的区分是 `tenant_id` label（来自网关绑定的 `WP_GLOBAL_TAGS=tenant_id=<id>`）。
-/// 本文件的表达式只有两种形态：`{...}` 与 `count by (x) ({...})`，所以逐 `{` 注入即可。
+/// 本文件里的表达式必须带选择器：`{...}` 或 `f({...})`（聚合函数包着选择器）。
+/// **不要写没有任何选择器的纯聚合**（如 `sum(rate(m[5m]))`）—— 那类表达式不会被打上
+/// 租户过滤，多客户站点会直接跨租户串数。
 ///
 /// `tenant` 为空（不属于单客户站点的异常态）时原样返回 —— 宁可变回旧行为，也不拼出非法 PromQL。
 fn scope_tenant(expr: &str, tenant: &str) -> String {
@@ -1005,6 +1066,28 @@ mod tests {
         for fact in HOST_FACTS {
             let name = spec_name(fact).expect("resolved");
             assert_eq!(fact_key(name), Some(*fact), "{fact} → {name} 反查不一致");
+        }
+    }
+
+    /// 公网出入的查询必须带 `{...}`：`scope_tenant` 靠逐 `{` 注入，
+    /// 纯聚合（`sum(rate(m[5m]))`）会绕过租户隔离，多客户站点直接跨租户串数。
+    #[test]
+    fn internet_rate_exprs_keep_a_tenant_scopable_selector() {
+        for fact in [
+            "host.net.internet_receive_bytes",
+            "host.net.internet_transmit_bytes",
+        ] {
+            let expr = rate_expr(fact, SAMPLE_WINDOW_SECONDS).expect("spec 表里应该有这两个 fact");
+            assert!(expr.contains("{__name__=\""), "{expr}");
+            assert!(
+                expr.contains(&format!("[{SAMPLE_WINDOW_SECONDS}s]")),
+                "窗口与其他读数同口径：{expr}"
+            );
+            let scoped = scope_tenant(&expr, "t-001");
+            assert!(
+                scoped.contains("tenant_id=\"t-001\""),
+                "租户过滤没进去：{scoped}"
+            );
         }
     }
 
