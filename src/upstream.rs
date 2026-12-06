@@ -134,6 +134,15 @@ impl EvidenceClient {
         self.send(Method::GET, &path, tenant).await
     }
 
+    /// 流记录的入库计数（证据读口 `/internal/flows/stats`；老服务 404）。
+    ///
+    /// 与 `/internal/evidence/stats` 同一口径（累计条数 + 最后一次写入），
+    /// 但不带窗口计数：`flow_window` 是窗口聚合表，没有 O(1) 的窗口 count。
+    pub async fn flow_stats(&self, tenant: &str) -> Result<UpstreamResponse, String> {
+        self.send(Method::GET, "/internal/flows/stats", tenant)
+            .await
+    }
+
     pub async fn get(&self, tenant: &str, key: &str) -> Result<UpstreamResponse, String> {
         self.send(Method::GET, &format!("/internal/evidence/{key}"), tenant)
             .await

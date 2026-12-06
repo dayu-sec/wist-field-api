@@ -199,8 +199,8 @@ pub async fn overview(
 
 /// 一条通道「累计写进来多少 + 最后一次是什么时候」。
 ///
-/// 三条通道的单元本来就不一样：**证据按条**、**Atlas 按快照条数**、**指标按样本**。
-/// 这里照原样报 `unit`，**不做单位换算** —— 强行统一成一种单位只能靠编。
+/// 四条通道的单元本来就不一样：**证据按条**、**主机流量按条**、**Atlas 按快照条数**、
+/// **指标按样本**。这里照原样报 `unit`，**不做单位换算** —— 强行统一成一种单位只能靠编。
 ///
 /// 累计量由各服务自己的进程内计数器给（O(1)），所以看板可以秒级轮询；
 /// 为什么不由 BFF 自己算：准确条数在各自的服务里（索引表 / 投递表），
@@ -208,7 +208,7 @@ pub async fn overview(
 /// 服务还没提供端点时就把 `note` 带回去，页面上显示得出来缺什么。
 #[derive(Debug, Serialize)]
 pub struct IngestChannel {
-    /// `evidence` / `atlas` / `metrics`。
+    /// `evidence` / `flows` / `atlas` / `metrics`。
     pub id: &'static str,
     pub label: &'static str,
     /// 计数单位（`条` / `样本`）。
@@ -266,13 +266,14 @@ pub async fn ingest_stats(
     };
 
     let evidence = evidence_ingest(&state, &tenant, window).await;
+    let flows = flows_ingest(&state, &tenant).await;
     let atlas = atlas_ingest(&state, &tenant, window).await;
     let metrics = metrics_ingest(&state, &tenant, window).await;
 
     Json(IngestStats {
         window_seconds: window,
         checked_at_ms: now_ms() as i64,
-        channels: vec![evidence, atlas, metrics],
+        channels: vec![evidence, flows, atlas, metrics],
     })
     .into_response()
 }
@@ -301,6 +302,43 @@ async fn evidence_ingest(state: &AppState, tenant: &str, window: i64) -> IngestC
         Ok(response) => {
             channel.note = Some(if response.status == StatusCode::NOT_FOUND {
                 "证据服务还没有计数端点 /internal/evidence/stats（服务发版后这一行自动有数）"
+                    .to_string()
+            } else {
+                format!("证据服务返回 {}", response.status.as_u16())
+            });
+        }
+        Err(err) => channel.note = Some(format!("证据服务不可达：{err}")),
+    }
+    channel
+}
+
+/// 流记录：证据服务的 `/internal/flows/stats`（`{total, last_at_ms}`）。
+///
+/// 与证据对象分开一条通道：流记录走 `flow_window`、不进证据索引，混在一起会把
+/// 「证据 0 条」读成「流量也断了」。不提供窗口计数：`flow_window` 是窗口聚合表，
+/// 没有 O(1) 的窗口 count（重发是同键覆盖），所以 `received` 恒为 `None`。
+async fn flows_ingest(state: &AppState, tenant: &str) -> IngestChannel {
+    let mut channel = IngestChannel {
+        id: "flows",
+        label: "主机流量",
+        unit: "条",
+        total: None,
+        received: None,
+        last_at_ms: None,
+        note: None,
+    };
+    match state.evidence.flow_stats(tenant).await {
+        Ok(response) if response.status.is_success() => {
+            let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+            channel.total = body["total"].as_f64();
+            channel.last_at_ms = body["last_at_ms"].as_i64();
+            if channel.total.is_none() && channel.last_at_ms.is_none() {
+                channel.note = Some("证据服务返回的流量计数为空".to_string());
+            }
+        }
+        Ok(response) => {
+            channel.note = Some(if response.status == StatusCode::NOT_FOUND {
+                "证据服务还没有流量计数端点 /internal/flows/stats（升级 wist-evidence 0.6.1+ 后这一行自动有数）"
                     .to_string()
             } else {
                 format!("证据服务返回 {}", response.status.as_u16())
