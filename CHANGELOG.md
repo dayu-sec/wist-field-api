@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.8.5 · 2026-12-06
+
+- `/api/ingest/stats` 新增第 4 条通道 `flows`（主机流量）：读证据服务的
+  `/internal/flows/stats`，看板「数据进来没有」从此能单独看流量有没有在入库
+  （之前只有证据 / Atlas / 运行指标三条，流量写没写进来看不出来）。
+- 证据服务还是老版本（没这个端点）时，这一行会写明「升级 wist-evidence 0.6.1+」，
+  不静默缺一块。
+- 流量通道不报窗口计数（`received` 恒 `null`）：`flow_window` 是窗口聚合表，
+  重发是同键覆盖，没有 O(1) 的窗口 count。
+
 ## 0.8.4 · 2026-12-05
 
 - `/api/metrics` 的主机侧新增 `internet_receive_bytes_per_second` /
