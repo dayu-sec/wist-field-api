@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 0.8.6 · 2026-12-08
+
+- **「采集目标」不再把丢弃算进去**：`agent_collect_targets` 按 outcome 展开时，以前
+  `succeeded + failed + dropped` 全累加进 `collect_targets`，页面读成「一共 303 个目标」——
+  实际只有 153 个（容器采样上限 bug 时期 `dropped=150`）。现在 `collect_targets` 只算真正
+  试过的（`succeeded + failed`），`dropped` 仍单独一列。
+- 配合 agentd 0.58.7：`dropped=0` 也会上报，所以恢复后「丢弃」会立刻归零，
+  不再挂着最后一次非零值等 VM 的 lookback 过期。
+
 ## 0.8.5 · 2026-12-06
 
 - `/api/ingest/stats` 新增第 4 条通道 `flows`（主机流量）：读证据服务的
