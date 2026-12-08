@@ -813,12 +813,7 @@ async fn collect_overview(
                 // 同一条指标按 `target_kind` × `outcome` 展开：这里按 outcome 汇总，
                 // 保留「成功 / 丢弃」两个页面真正会看的数。
                 if let Some(value) = value {
-                    let dropped =
-                        metric.get(label::OUTCOME).and_then(Value::as_str) == Some("dropped");
-                    *row.collect_targets.get_or_insert(0.0) += value;
-                    if dropped {
-                        *row.collect_dropped.get_or_insert(0.0) += value;
-                    }
+                    apply_collect_target(row, metric, value);
                 }
             }
             agent_metric::UPLINK_METRICS_FAILED_TOTAL => row.uplink_failed_total = value,
@@ -987,6 +982,18 @@ fn business_rows(
     (rows, unassigned)
 }
 
+/// 把一条 `agent_collect_targets{target_kind,outcome}` 记到 agent 行上。
+///
+/// `collect_targets` 是**试过的目标数**（`succeeded` + `failed`，partial 计入 succeeded）；
+/// `dropped` 是没采到的，单列一列。两者相加在页面上会被读成「一共 303 个目标」，
+/// 而实际只有 153 个（现场：容器采样上限修好后，「采集目标」比真实目标数多出 150）。
+fn apply_collect_target(row: &mut AgentRow, metric: &Value, value: f64) {
+    match metric.get(label::OUTCOME).and_then(Value::as_str) {
+        Some("dropped") => *row.collect_dropped.get_or_insert(0.0) += value,
+        _ => *row.collect_targets.get_or_insert(0.0) += value,
+    }
+}
+
 /// 累加：`None` 表示「没有任何一台主机报过这个维度」，与「和为 0」是两回事。
 fn add_option(slot: &mut Option<f64>, value: Option<f64>) {
     if let Some(value) = value {
@@ -1127,6 +1134,27 @@ mod tests {
                 "租户过滤没进去：{scoped}"
             );
         }
+    }
+
+    #[test]
+    fn collect_targets_excludes_dropped_targets() {
+        // 153 个容器：succeeded=153、dropped=150（上限 bug 时期）。
+        // 「采集目标」必须是 153，不能是 303。
+        let mut row = AgentRow::default();
+        apply_collect_target(&mut row, &json!({ "outcome": "succeeded" }), 153.0);
+        apply_collect_target(&mut row, &json!({ "outcome": "failed" }), 2.0);
+        apply_collect_target(&mut row, &json!({ "outcome": "dropped" }), 150.0);
+        assert_eq!(row.collect_targets, Some(155.0));
+        assert_eq!(row.collect_dropped, Some(150.0));
+    }
+
+    #[test]
+    fn dropped_zero_lands_in_its_own_column_and_does_not_touch_targets() {
+        let mut row = AgentRow::default();
+        apply_collect_target(&mut row, &json!({ "outcome": "succeeded" }), 153.0);
+        apply_collect_target(&mut row, &json!({ "outcome": "dropped" }), 0.0);
+        assert_eq!(row.collect_targets, Some(153.0));
+        assert_eq!(row.collect_dropped, Some(0.0));
     }
 
     #[test]

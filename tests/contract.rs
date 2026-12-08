@@ -1264,7 +1264,9 @@ async fn metrics_page_reads_the_compute_zone_victoria_metrics() {
     assert_eq!(agent["memory_bytes"], 104_857_600.0);
     assert_eq!(agent["admin_latency_ms"], 15.0);
     // 采集记账按 outcome 汇总；`target_kind` 不进身份 label。
-    assert_eq!(agent["collect_targets"], 4.0);
+    // 「采集目标」只算真正试过的（succeeded + failed）：`dropped` 单列，
+    // 混进来会把目标数虚增（153 个容器 / 丢 150 → 曾显示 303）。
+    assert_eq!(agent["collect_targets"], 3.0);
     assert_eq!(agent["collect_dropped"], 1.0);
     assert!(agent["labels"].get("target_kind").is_none(), "{body}");
 }
