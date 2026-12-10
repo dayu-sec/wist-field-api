@@ -837,6 +837,7 @@ fn require_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal,
                     subject: operator.to_string(),
                     roles: Vec::new(),
                     tenants: state.config.evidence.allowed_tenants.clone(),
+                    cred_scoped: false,
                 }),
                 None => Err(OperatorError::MissingHeader(name.clone())),
             }
@@ -851,12 +852,11 @@ fn require_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal,
                 return Err(OperatorError::InvalidCredential);
             };
             match verifier.verify(token) {
-                Ok(caller) => Ok(Principal {
-                    subject: caller.subject,
-                    roles: caller.roles,
-                    // M1.5：可选客户来自配置；M2 换成 `caller.tenants`（凭据的 resources）。
-                    tenants: state.config.evidence.allowed_tenants.clone(),
-                }),
+                Ok(caller) => Ok(Principal::from_caller(
+                    caller,
+                    &state.config.evidence.allowed_tenants,
+                    state.config.evidence.default_tenant.as_deref(),
+                )),
                 Err(crate::credentials::VerifyError::RoleRequired) => {
                     Err(OperatorError::RoleRequired)
                 }
