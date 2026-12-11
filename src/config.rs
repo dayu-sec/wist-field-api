@@ -77,6 +77,12 @@ pub enum AuthMode {
 pub struct AuthConfig {
     pub mode: AuthMode,
     pub operator_header: String,
+    /// 要求每条凭据都必须声明 `resources.tenants`（默认关 = M1.5 兼容）。
+    ///
+    /// 打开后，没有 `resources.tenants` 的令牌一律 403。为什么要这个开关：
+    /// “漏配 / 旧令牌”在多客户站点上就等于全客户可见，而这件事在页面上看不出来。
+    /// 只对 `cred` 模式有意义；`ingress` 没有凭据可收窄，配了就是错配置。
+    pub require_tenant_scope: bool,
 }
 
 /// 访问凭据（`wist-cred` 的验证方 `X`）。
@@ -309,6 +315,9 @@ struct RawAuth {
     mode: String,
     #[serde(default = "default_operator_header")]
     operator_header: String,
+    /// 见 `AuthConfig::require_tenant_scope`。
+    #[serde(default)]
+    require_tenant_scope: bool,
 }
 
 impl Default for RawAuth {
@@ -316,6 +325,7 @@ impl Default for RawAuth {
         Self {
             mode: default_auth_mode(),
             operator_header: default_operator_header(),
+            require_tenant_scope: false,
         }
     }
 }
@@ -388,6 +398,13 @@ impl RawConfig {
         if self.auth.operator_header.trim().is_empty() {
             bail!("auth.operator_header must not be empty");
         }
+        if mode == AuthMode::Ingress && self.auth.require_tenant_scope {
+            // 一个“看起来开了、其实什么都不拦”的安全开关比没开更危险。
+            bail!(
+                "auth.require_tenant_scope only applies to auth.mode = cred \
+                 (ingress has no credentials to narrow)"
+            );
+        }
         // 单客户站点：没有可选集合时，必须有一个兜底租户（否则不知道该查谁）。
         if self.evidence.allowed_tenants.is_empty()
             && self
@@ -429,6 +446,7 @@ impl RawConfig {
             auth: AuthConfig {
                 mode,
                 operator_header: self.auth.operator_header,
+                require_tenant_scope: self.auth.require_tenant_scope,
             },
             credentials: match self.credentials {
                 Some(raw) => {
@@ -577,6 +595,8 @@ mod tests {
         let credentials = config.credentials.as_ref().expect("credentials");
         assert_eq!(credentials.required_roles, vec!["read"]);
         assert_eq!(config.auth.operator_header, "x-field-operator");
+        // 默认不强制凭据作用域（老部署 / 老令牌照旧可用）。
+        assert!(!config.auth.require_tenant_scope);
         assert_eq!(config.evidence.scopes, vec!["evidence:read"]);
         assert_eq!(config.evidence.max_sensitivity, "paths");
         assert!(config.atlas.is_none());
@@ -617,6 +637,46 @@ mod tests {
         .expect("ingress is still supported behind a proxy");
         assert_eq!(config.auth.mode, AuthMode::Ingress);
         assert!(config.credentials.is_none());
+    }
+
+    #[test]
+    fn require_tenant_scope_is_parsed_in_cred_mode() {
+        let config = parse(
+            r#"
+            [auth]
+            require_tenant_scope = true
+
+            [credentials]
+            file = "/etc/wist-field-api/cred/cred.toml"
+
+            [evidence]
+            base_url = "http://127.0.0.1:8443"
+            tenant = "t-001"
+            "#,
+        )
+        .expect("cred mode may require a tenant scope");
+        assert!(config.auth.require_tenant_scope);
+    }
+
+    #[test]
+    fn require_tenant_scope_in_ingress_mode_is_rejected() {
+        // ingress 没有凭据可收窄：配了就是个“看起来在拦、其实什么都不拦”的假开关。
+        let error = parse(
+            r#"
+            [auth]
+            mode = "ingress"
+            require_tenant_scope = true
+
+            [evidence]
+            base_url = "http://x"
+            tenant = "t-001"
+            "#,
+        )
+        .expect_err("ingress cannot require a credential scope");
+        assert!(
+            error.to_string().contains("require_tenant_scope"),
+            "{error}"
+        );
     }
 
     #[test]

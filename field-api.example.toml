@@ -12,6 +12,9 @@ listen_addr = "127.0.0.1:19200"
 # **没有「不校验」这一档。**
 mode = "cred"
 operator_header = "x-field-operator"
+# 多客户站点建议打开：要求每条凭据都声明 `resources.tenants`（没声明的一律 403）。
+# 关闭（默认）= 旧令牌保持 M1.5 行为（作用域 = 站点集合）；ingress 模式下配它会启动报错。
+# require_tenant_scope = true
 
 [credentials]
 # 接入命令落的 `cred.toml`（identity + verify 两段），本服务只认这个文件。

@@ -29,6 +29,7 @@ fn config(base_url: String, mode: AuthMode) -> Config {
         auth: AuthConfig {
             mode,
             operator_header: "x-console-operator".to_string(),
+            require_tenant_scope: false,
         },
         credentials: None,
         evidence: EvidenceConfig {
@@ -745,9 +746,9 @@ async fn capabilities_report_mixed_backends_as_not_signable() {
 }
 
 #[tokio::test]
-async fn healthz_echoes_the_customer_manifest() {
-    // `/healthz` 是运维第一眼看的地方：多客户站点的故障大多是「客户集合不对」，
-    // 所以这里必须把启动时读到的清单露出来（只报 id 与模式，不报地址）。
+async fn healthz_reports_the_shape_without_leaking_the_customer_ids() {
+    // `/healthz` 不需任何身份（容器的健康检查要能打）：只报形态与数量，
+    // 不能把客户清单当成未认证的“越权目录”送出去。
     let base = spawn_stub().await;
     let app = api::router(state(config_with_tenants(
         base,
@@ -766,13 +767,24 @@ async fn healthz_echoes_the_customer_manifest() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "ok");
     assert_eq!(body["customers"]["mode"], "multi", "{body}");
+    assert_eq!(body["customers"]["count"], 2, "{body}");
+    assert!(
+        body["customers"].get("ids").is_none(),
+        "未认证的 /healthz 不能回显客户 id：{body}"
+    );
+    assert_eq!(body["auth"], "ingress", "{body}");
+    // 默认租户是服务端兜底，不外露（与 `/api/session` 同一条纪律）。
+    assert!(body.get("default_tenant").is_none(), "{body}");
+
+    // 具体清单只给有身份的人（运维排障看的就是这个）。
+    let (status, body) = call(&app, operator_get("/api/health")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["customers"]["mode"], "multi", "{body}");
     assert_eq!(
         body["customers"]["ids"],
         json!(["t-001", "t-002"]),
         "{body}"
     );
-    assert_eq!(body["auth"], "ingress", "{body}");
-    // 默认租户是服务端兜底，不外露（与 `/api/session` 同一条纪律）。
     assert!(body.get("default_tenant").is_none(), "{body}");
 }
 
@@ -1670,6 +1682,7 @@ fn cred_app(
     allowed: &[&str],
     token: &str,
     scoped_tenants: Option<&[&str]>,
+    require_tenant_scope: bool,
 ) -> (Router, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "wist-field-api-cred-scope-{}-{}",
@@ -1731,12 +1744,9 @@ roles = ["read"]
     })
     .expect("credentials runtime");
 
-    let mut app_state = state(config_with_tenants(
-        base,
-        AuthMode::Cred,
-        allowed.first().copied(),
-        allowed,
-    ));
+    let mut cfg = config_with_tenants(base, AuthMode::Cred, allowed.first().copied(), allowed);
+    cfg.auth.require_tenant_scope = require_tenant_scope;
+    let mut app_state = state(cfg);
     app_state.credentials = Some(Arc::new(runtime));
     (api::router(app_state), dir)
 }
@@ -1752,7 +1762,13 @@ fn bearer_get(uri: &str, token: &str) -> Request<Body> {
 #[tokio::test]
 async fn a_scoped_token_cannot_read_another_customer() {
     let base = spawn_stub().await;
-    let (app, dir) = cred_app(base, &["t-001", "t-002"], SCOPED_TOKEN, Some(&["t-001"]));
+    let (app, dir) = cred_app(
+        base,
+        &["t-001", "t-002"],
+        SCOPED_TOKEN,
+        Some(&["t-001"]),
+        false,
+    );
 
     // 站点白名单里有 t-002，但令牌只授权了 t-001 → 403（不静默改用别的客户）。
     let (status, body) = call(&app, bearer_get("/api/evidence?tenant=t-002", SCOPED_TOKEN)).await;
@@ -1771,7 +1787,13 @@ async fn a_scoped_token_cannot_read_another_customer() {
 #[tokio::test]
 async fn a_token_scoped_out_of_the_deployment_is_refused_everywhere() {
     let base = spawn_stub().await;
-    let (app, dir) = cred_app(base, &["t-001", "t-002"], SCOPED_TOKEN, Some(&["t-999"]));
+    let (app, dir) = cred_app(
+        base,
+        &["t-001", "t-002"],
+        SCOPED_TOKEN,
+        Some(&["t-999"]),
+        false,
+    );
 
     // 与本部署不相交 → 所有数据接口都拒，**绝不**回落到 default_tenant。
     for uri in [
@@ -1797,7 +1819,13 @@ async fn a_token_scoped_out_of_the_deployment_is_refused_everywhere() {
 #[tokio::test]
 async fn session_reports_the_token_scope_not_the_station_list() {
     let base = spawn_stub().await;
-    let (app, dir) = cred_app(base, &["t-001", "t-002"], SCOPED_TOKEN, Some(&["t-002"]));
+    let (app, dir) = cred_app(
+        base,
+        &["t-001", "t-002"],
+        SCOPED_TOKEN,
+        Some(&["t-002"]),
+        false,
+    );
 
     let (status, body) = call(&app, bearer_get("/api/session", SCOPED_TOKEN)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1811,7 +1839,7 @@ async fn session_reports_the_token_scope_not_the_station_list() {
 #[tokio::test]
 async fn a_token_without_resources_tenants_keeps_the_old_behaviour() {
     let base = spawn_stub().await;
-    let (app, dir) = cred_app(base, &["t-001", "t-002"], UNSCOPED_TOKEN, None);
+    let (app, dir) = cred_app(base, &["t-001", "t-002"], UNSCOPED_TOKEN, None, false);
 
     // 旧令牌没有 `resources.tenants`：作用域就是站点集合（M1.5 行为，升级不打断现场）。
     let (status, body) = call(&app, bearer_get("/api/session", UNSCOPED_TOKEN)).await;
@@ -1829,6 +1857,45 @@ async fn a_token_without_resources_tenants_keeps_the_old_behaviour() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["seen_tenant"], "t-002");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 多客户站点的强烈建议配置：**每条令牌都必须声明 `resources.tenants`**。
+///
+/// 没有这个开关时，“漏配 / 旧令牌”就等于全客户可见，而页面上看不出来。
+#[tokio::test]
+async fn a_token_without_a_tenant_scope_is_refused_when_the_deployment_requires_it() {
+    let base = spawn_stub().await;
+
+    // 没有 `resources.tenants` 的令牌 → 403（不是 401：令牌本身是好的，是授权不够）。
+    let (app, dir) = cred_app(
+        base.clone(),
+        &["t-001", "t-002"],
+        UNSCOPED_TOKEN,
+        None,
+        true,
+    );
+    let (status, body) = call(
+        &app,
+        bearer_get("/api/evidence?tenant=t-001", UNSCOPED_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "field_tenant_scope_required");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 同一部署里带了作用域的令牌照常可用。
+    let (app, dir) = cred_app(
+        base,
+        &["t-001", "t-002"],
+        SCOPED_TOKEN,
+        Some(&["t-001"]),
+        true,
+    );
+    let (status, body) = call(&app, bearer_get("/api/evidence?kind=x", SCOPED_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["seen_tenant"], "t-001");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

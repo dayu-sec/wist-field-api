@@ -143,11 +143,14 @@ async fn require_initialized(
     next.run(request).await
 }
 
-/// `/healthz`：进程活着 + **启动时读到的客户清单**（配错了第一眼就能看出来）。
+/// `/healthz`：进程活着 + **部署形态**（配错了第一眼就能看出来）。
 ///
-/// 回显清单而不是“就绪了”三个字：多客户站点的绝大多数故障都是「客户集合不对」
-/// （清单没与 cells 对齐 / 忘了 localize / 容器没重建），而那正是这里能把住的。
-/// 只报 **id 与模式**：不报证据地址、不报 default tenant（那是服务端兜底，不对外）。
+/// 回显「单/多客户 + 几项」而不是“就绪了”三个字：多客户站点的绝大多数故障都是
+/// 「客户集合不对」（清单没与 cells 对齐 / 忘了 localize / 容器没重建），数量不对就能看出来。
+///
+/// **不回显客户 id**：这个端点不需要任何身份（容器的健康检查要能打），把清单放在这里
+/// 等于给未认证的调用方一个「该拿哪个编号去越权」的目录。要看具体清单走 `/api/health`
+/// （要操作员身份）。也不报证据地址与 default tenant（那是服务端兜底，不对外）。
 async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
     let tenants = &state.config.evidence.allowed_tenants;
     Json(json!({
@@ -155,7 +158,7 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
         "customers": {
             // 集合里有多个才需要调用方显式选客户；单个/为空都是单客户站点的形态。
             "mode": if tenants.len() > 1 { "multi" } else { "single" },
-            "ids": tenants,
+            "count": tenants.len(),
         },
         "auth": match state.config.auth.mode {
             AuthMode::Cred => "cred",
@@ -178,6 +181,8 @@ struct Health {
     /// （`/config/stack-version.txt`），或直接给 `WIST_FIELD_STACK_VERSION`。
     /// 读不到就是 null，页面显示「—」，不编一个假值。
     stack_version: Option<String>,
+    /// 本部署服务的客户集合（只给要操作员身份的 `/api/health`；`/healthz` 只报数量）。
+    customers: serde_json::Value,
     sources: serde_json::Value,
     interfaces: serde_json::Value,
 }
@@ -275,6 +280,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         stack_version: stack_version(),
+        customers: customer_manifest(&state),
         interfaces: json!(interfaces),
         sources: json!({
             "evidence": evidence,
@@ -287,6 +293,15 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
         }),
     })
     .into_response()
+}
+
+/// 客户清单（**只在有身份之后**才给：页面排障要看具体是哪些 id）。
+fn customer_manifest(state: &AppState) -> serde_json::Value {
+    let tenants = &state.config.evidence.allowed_tenants;
+    json!({
+        "mode": if tenants.len() > 1 { "multi" } else { "single" },
+        "ids": tenants,
+    })
 }
 
 /// `GET /api/session`：把调用方能选的客户如实告诉前端。
@@ -863,11 +878,23 @@ fn require_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal,
                 return Err(OperatorError::InvalidCredential);
             };
             match verifier.verify(token) {
-                Ok(caller) => Ok(Principal::from_caller(
-                    caller,
-                    &state.config.evidence.allowed_tenants,
-                    state.config.evidence.default_tenant.as_deref(),
-                )),
+                Ok(caller) => {
+                    // 本部署要求凭据声明作用域：没有 `resources.tenants` 的令牌等于“全客户可见”，
+                    // 那正是这个开关要拦住的那一类（旧令牌 / 签发时漏填）。
+                    if state.config.auth.require_tenant_scope && caller.scoped_tenants.is_none() {
+                        log::warn!(
+                            "event=FieldTenantScopeRequired subject={} — this deployment requires \
+                             credentials to declare `resources.tenants`",
+                            caller.subject
+                        );
+                        return Err(OperatorError::TenantScopeRequired);
+                    }
+                    Ok(Principal::from_caller(
+                        caller,
+                        &state.config.evidence.allowed_tenants,
+                        state.config.evidence.default_tenant.as_deref(),
+                    ))
+                }
                 Err(crate::credentials::VerifyError::RoleRequired) => {
                     Err(OperatorError::RoleRequired)
                 }
@@ -911,6 +938,8 @@ enum OperatorError {
     InvalidCredential,
     /// `cred` 模式：token 有效，但角色不够（403，不是 401）。
     RoleRequired,
+    /// `cred` 模式：本部署要求凭据声明 `resources.tenants`，而这张令牌没有（403）。
+    TenantScopeRequired,
     /// 摘要表读不了：服务端故障，**不是**「你的令牌不对」（503）。
     StoreUnavailable,
 }
@@ -937,6 +966,12 @@ impl OperatorError {
                 StatusCode::FORBIDDEN,
                 "field_role_required",
                 "access token is valid but does not grant access",
+            ),
+            Self::TenantScopeRequired => error_response(
+                StatusCode::FORBIDDEN,
+                "field_tenant_scope_required",
+                "this deployment requires access tokens to declare `resources.tenants`: \
+                 re-issue this credential with an explicit customer scope",
             ),
             Self::StoreUnavailable => error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
