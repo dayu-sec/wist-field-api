@@ -1627,3 +1627,208 @@ async fn single_customer_metrics_do_not_require_a_tenant_label() {
         "{body}"
     );
 }
+
+// ── cred 模式：凭据 `resources.tenants` 的租户作用域（M2）─────────────────
+//
+// 这几条必须走 HTTP 层：租户隔离的全部执行点，是 `resolve_tenant` 之后那个
+// `x-evidence-tenant` 头。只在 `Principal` 上单测，等于没验「请求真的被拦住」。
+
+const SCOPED_TOKEN: &str = "wcr_scoped_field_tok";
+const UNSCOPED_TOKEN: &str = "wcr_unscoped_field_tok";
+
+/// 一套真的 mTLS 材料（`credentials::build` 缺文件会拒启动）。
+fn write_cred_materials(dir: &std::path::Path) {
+    use wist_pki::CertificateAuthority;
+    wist_pki::tls::install_crypto_provider();
+
+    let (authority, ca_pem, _key) = CertificateAuthority::generate("Stub CA").expect("ca");
+    let key = rcgen::KeyPair::generate().expect("key");
+    let mut params = rcgen::CertificateParams::default();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "field.internal".to_string());
+    let csr = params
+        .serialize_request(&key)
+        .expect("csr")
+        .pem()
+        .expect("csr pem");
+    let issued = authority
+        .issue_server_certificate(&csr, &["field.internal".to_string()], 3600)
+        .expect("issue");
+    std::fs::write(dir.join("server.crt"), &issued.certificate_pem).expect("cert");
+    std::fs::write(dir.join("server.key"), key.serialize_pem()).expect("key");
+    std::fs::write(dir.join("client-ca.pem"), &ca_pem).expect("ca");
+}
+
+/// `auth.mode = cred` 的 app：摘要表里只有一条凭据（`token` 的 sha256）。
+///
+/// `scoped_tenants`：
+/// - `None`：令牌**没有** `resources.tenants`（M1.5 的旧令牌，作用域 = 站点集合）；
+/// - `Some(list)`：令牌显式声明了作用域（`&[]` = 空集合，什么都看不到）。
+fn cred_app(
+    base: String,
+    allowed: &[&str],
+    token: &str,
+    scoped_tenants: Option<&[&str]>,
+) -> (Router, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "wist-field-api-cred-scope-{}-{}",
+        std::process::id(),
+        {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        }
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    write_cred_materials(&dir);
+
+    let cred_file = dir.join("cred.toml");
+    std::fs::write(
+        &cred_file,
+        r#"
+[identity]
+cert = "server.crt"
+key = "server.key"
+client_ca = "client-ca.pem"
+
+[verify]
+audience = "wist-field-api"
+allowed_issuers = ["wist-cred"]
+roles = ["read"]
+"#,
+    )
+    .expect("cred.toml");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs() as i64;
+    let mut entry = json!({
+        "credential_id": "cred_field_1",
+        "digest": format!("sha256:{}", wist_auth::sha256_hex(token)),
+        "subject": "wist-mcp",
+        "roles": ["read"],
+        "audience": "wist-field-api",
+        "issued_at": now,
+        "expires_at": now + 3600,
+        "revision": 1
+    });
+    if let Some(tenants) = scoped_tenants {
+        entry["resources"] = json!({ "tenants": tenants });
+    }
+    let store_path = dir.join("credentials.json");
+    std::fs::write(
+        &store_path,
+        json!({ "revision": 1, "credentials": [entry] }).to_string(),
+    )
+    .expect("credentials.json");
+
+    let runtime = wist_field_api::credentials::build(&wist_field_api::config::CredentialsConfig {
+        file: cred_file,
+        listen_addr: "127.0.0.1:0".to_string(),
+        store_path,
+        required_roles: vec!["read".to_string()],
+    })
+    .expect("credentials runtime");
+
+    let mut app_state = state(config_with_tenants(
+        base,
+        AuthMode::Cred,
+        allowed.first().copied(),
+        allowed,
+    ));
+    app_state.credentials = Some(Arc::new(runtime));
+    (api::router(app_state), dir)
+}
+
+fn bearer_get(uri: &str, token: &str) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_scoped_token_cannot_read_another_customer() {
+    let base = spawn_stub().await;
+    let (app, dir) = cred_app(base, &["t-001", "t-002"], SCOPED_TOKEN, Some(&["t-001"]));
+
+    // 站点白名单里有 t-002，但令牌只授权了 t-001 → 403（不静默改用别的客户）。
+    let (status, body) = call(&app, bearer_get("/api/evidence?tenant=t-002", SCOPED_TOKEN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "tenant_not_allowed");
+
+    // 令牌范围内 → 正常转发，且上游看到的是**服务端算出来的**客户。
+    let (status, body) = call(&app, bearer_get("/api/evidence?kind=x", SCOPED_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["seen_tenant"], "t-001");
+    assert_eq!(body["seen_query"], "kind=x");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_token_scoped_out_of_the_deployment_is_refused_everywhere() {
+    let base = spawn_stub().await;
+    let (app, dir) = cred_app(base, &["t-001", "t-002"], SCOPED_TOKEN, Some(&["t-999"]));
+
+    // 与本部署不相交 → 所有数据接口都拒，**绝不**回落到 default_tenant。
+    for uri in [
+        "/api/evidence",
+        "/api/evidence?tenant=t-001",
+        "/api/flows",
+        "/api/metrics",
+    ] {
+        let (status, body) = call(&app, bearer_get(uri, SCOPED_TOKEN)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert_eq!(body["error"]["code"], "tenant_not_allowed", "{uri}");
+    }
+
+    // session 必须把「令牌没授权任何客户」和「单客户站点」分开说：
+    // 回空集合会让前端不弹选择器，之后每个请求都 403（页面看着正常但全挂）。
+    let (status, body) = call(&app, bearer_get("/api/session", SCOPED_TOKEN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "credential_tenant_scope_empty");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn session_reports_the_token_scope_not_the_station_list() {
+    let base = spawn_stub().await;
+    let (app, dir) = cred_app(base, &["t-001", "t-002"], SCOPED_TOKEN, Some(&["t-002"]));
+
+    let (status, body) = call(&app, bearer_get("/api/session", SCOPED_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tenants"], json!(["t-002"]), "{body}");
+    // 默认客户不回去：前端不许猜默认值。
+    assert!(body.get("default_tenant").is_none(), "{body}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_token_without_resources_tenants_keeps_the_old_behaviour() {
+    let base = spawn_stub().await;
+    let (app, dir) = cred_app(base, &["t-001", "t-002"], UNSCOPED_TOKEN, None);
+
+    // 旧令牌没有 `resources.tenants`：作用域就是站点集合（M1.5 行为，升级不打断现场）。
+    let (status, body) = call(&app, bearer_get("/api/session", UNSCOPED_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tenants"], json!(["t-001", "t-002"]), "{body}");
+
+    // 多客户：不带 `?tenant=` 仍然 400，带站点内的就可以。
+    let (status, body) = call(&app, bearer_get("/api/evidence", UNSCOPED_TOKEN)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "tenant_required");
+    let (status, body) = call(
+        &app,
+        bearer_get("/api/evidence?tenant=t-002", UNSCOPED_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["seen_tenant"], "t-002");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

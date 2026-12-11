@@ -23,7 +23,16 @@ required_roles = ["read"]
 # 到证据服务的身份：BFF 持有的**唯一**凭据来源，浏览器不接受这三项传参。
 [evidence]
 base_url = "http://127.0.0.1:19174"
+# 单客户站点的兜底租户（多客户站点里不带 `?tenant=` 时**不会**用它）。
 tenant = "t-001"
+# 多客户站点：本部署服务的客户集合（白名单 / 上限），不是“调用方能看什么”。
+#
+# 调用方实际能看的 = 本集合 ∩ 凭据的 `resources.tenants`：
+#   - 凭据没声明 `resources.tenants`      → 就是本集合（M1.5 的行为）；
+#   - 声明了且有交集                      → 交集（令牌只能收窄，不能越出本集合）；
+#   - 声明了但一个都不相交 / 显式空数组  → 403，**不**回落 `tenant`。
+# 空（或只有一项）= 单客户站点，由上面的 `tenant` 兜底。
+# allowed_tenants = ["t-001", "t-002"]
 scopes = ["evidence:read"]
 max_sensitivity = "paths"
 timeout_secs = 10

@@ -248,17 +248,44 @@ pub struct Caller {
     pub scoped_tenants: Option<Vec<String>>,
 }
 
+/// 调用方的租户作用域。
+///
+/// **两种来源的「空集合」含义相反**，所以不能只用一个 `Vec` 表示：
+/// - [`TenantScope::Station`]：令牌没声明 `resources.tenants`，集合来自部署配置；
+///   空 = 单客户站点，由 `default_tenant` 兜底；
+/// - [`TenantScope::Credential`]：令牌声明了 `resources.tenants`，这里是与站点上限取交集后的
+///   结果；空 = 这个令牌在本部署上一个客户都看不到，**绝不回落兜底** ——
+///   否则收窄规则会在最该收窄的那一步反向放宽。
+#[derive(Debug, Clone)]
+pub enum TenantScope {
+    /// 作用域来自站点配置（`ingress` 模式，或令牌没有声明 `resources.tenants`）。
+    Station(Vec<String>),
+    /// 凭据声明的范围与站点上限的交集。空 = 拒绝一切。
+    Credential(Vec<String>),
+}
+
+impl TenantScope {
+    pub fn tenants(&self) -> &[String] {
+        match self {
+            Self::Station(tenants) | Self::Credential(tenants) => tenants,
+        }
+    }
+
+    /// 凭据显式收窄过（`resources.tenants` 存在）。
+    pub fn is_credential(&self) -> bool {
+        matches!(self, Self::Credential(_))
+    }
+}
+
 /// 一次请求的调用方（**服务端算出来的**身份，不是浏览器自述）。
 ///
-/// `tenants` 来自站点允许集合与凭据 `resources.tenants` 的交集（仅收窄、不放宽）。
+/// 能看哪些客户由 `scope` 决定：站点配置（`ingress` / 令牌未声明范围）或
+/// 令牌范围 ∩ 站点上限（凭据带了 `resources.tenants`）。**仅收窄、不放宽**。
 #[derive(Debug, Clone)]
 pub struct Principal {
     pub subject: String,
     pub roles: Vec<String>,
-    /// 可选客户集合。仅当 `!cred_scoped && tenants.is_empty()` 时退回单客户兜底 `default_tenant`。
-    pub tenants: Vec<String>,
-    /// 凭据显式声明了 `resources.tenants`：空交集必须 fail-closed（绝不回落 `default_tenant`）。
-    pub cred_scoped: bool,
+    scope: TenantScope,
 }
 
 /// 选客户失败的两类原因（对外分别是 400 / 403）。
@@ -271,21 +298,54 @@ pub enum TenantError {
 }
 
 impl Principal {
+    /// 作用域直接来自站点配置（`ingress`：入口已认证，没有凭据范围可收窄）。
+    pub fn station(
+        subject: impl Into<String>,
+        roles: Vec<String>,
+        allowed_tenants: Vec<String>,
+    ) -> Self {
+        Self {
+            subject: subject.into(),
+            roles,
+            scope: TenantScope::Station(allowed_tenants),
+        }
+    }
+
+    /// 本次可选的客户集合（**不是**默认客户：默认值只由 `resolve_tenant` 的兜底参数决定）。
+    pub fn tenants(&self) -> &[String] {
+        self.scope.tenants()
+    }
+
+    /// 凭据显式声明了 `resources.tenants`。
+    ///
+    /// `/api/session` 用它把「单客户站点」和「令牌没授权任何客户」分开说 ——
+    /// 两者都是空集合，但前端要做的处理相反。
+    pub fn credential_scoped(&self) -> bool {
+        self.scope.is_credential()
+    }
+
     /// 基于已验证凭据与站点租户配置构造 `Principal`（令牌只能收窄，不能越出站点配置）。
     pub fn from_caller(
         caller: Caller,
         station_allowed_tenants: &[String],
         default_tenant: Option<&str>,
     ) -> Self {
-        let Some(token_tenants) = caller.scoped_tenants else {
+        let Caller {
+            subject,
+            roles,
+            scoped_tenants,
+        } = caller;
+        let Some(token_tenants) = scoped_tenants else {
             return Self {
-                subject: caller.subject,
-                roles: caller.roles,
-                tenants: station_allowed_tenants.to_vec(),
-                cred_scoped: false,
+                subject,
+                roles,
+                scope: TenantScope::Station(station_allowed_tenants.to_vec()),
             };
         };
 
+        // 站点上限：白名单优先；只有单客户站点（白名单为空）才退回兜底租户。
+        // 两者都空在配置层就被拒了（`Config::resolve`）；这里若真出现，按「没有上限」处理
+        // 就等于让令牌凭空造出客户 —— 所以一个都不给（fail-closed）。
         let ceiling: Vec<&str> = if !station_allowed_tenants.is_empty() {
             station_allowed_tenants
                 .iter()
@@ -293,57 +353,82 @@ impl Principal {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .collect()
-        } else if let Some(def) = default_tenant.map(str::trim).filter(|v| !v.is_empty()) {
+        } else if let Some(def) = default_tenant
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             vec![def]
         } else {
             Vec::new()
         };
 
+        let requested = token_tenants
+            .iter()
+            .filter(|raw| !raw.trim().is_empty())
+            .count();
         let mut effective = Vec::new();
-        for raw in token_tenants {
-            let tenant = raw.trim();
-            if tenant.is_empty() {
-                continue;
-            }
-            if !ceiling.is_empty() && !ceiling.contains(&tenant) {
-                continue;
-            }
-            if !effective.iter().any(|seen| seen == tenant) {
-                effective.push(tenant.to_string());
+        // 上限为空（配置层已拒绝，理论上不可达）时一个都不给：
+        // 让令牌自己“造”出客户，等于绕过部署边界。
+        if !ceiling.is_empty() {
+            for raw in token_tenants {
+                let tenant = raw.trim();
+                if tenant.is_empty() || !ceiling.contains(&tenant) {
+                    continue;
+                }
+                if !effective.iter().any(|seen| seen == tenant) {
+                    effective.push(tenant.to_string());
+                }
             }
         }
 
+        // 现场最难分的两种「看不到数据」在这里分开：令牌签错了客户 / 站点白名单改过名。
+        // 只报条数与主体，不回显客户 id（与对外「不暴露客户是否存在」同一条纪律）。
+        if effective.is_empty() {
+            log::warn!(
+                "event=FieldTenantScopeEmpty subject={subject} requested={requested} \
+                 station_ceiling={} — this token grants no customer on this deployment; \
+                 every data request will be refused",
+                ceiling.len()
+            );
+        } else if effective.len() < requested {
+            log::debug!(
+                "event=FieldTenantScopeNarrowed subject={subject} requested={requested} effective={}",
+                effective.len()
+            );
+        }
+
         Self {
-            subject: caller.subject,
-            roles: caller.roles,
-            tenants: effective,
-            cred_scoped: true,
+            subject,
+            roles,
+            scope: TenantScope::Credential(effective),
         }
     }
 
     /// 定下这次请求用哪个客户。
     ///
-    /// 顺序：显式指定（必须在集合内）→ 集合只有一个就自动用 → 否则（若非 cred 显式收窄）用兜底租户。
-    /// 多客户不带 `tenant` 一律拒，不“默认取第一个”：那类退化正是看错客户/越权的来源。
+    /// 顺序：显式指定（必须在集合内）→ 集合只有一个就自动用 → 否则（非凭据显式收窄时）
+    /// 用兜底租户。多客户不带 `tenant` 一律拒，不「默认取第一个」：那类退化正是看错客户/越权的来源。
     pub fn resolve_tenant(
         &self,
         requested: Option<&str>,
         default_tenant: Option<&str>,
     ) -> Result<String, TenantError> {
+        let allowed = self.tenants();
         let requested = requested.map(str::trim).filter(|value| !value.is_empty());
         if let Some(tenant) = requested {
-            return if self.tenants.iter().any(|allowed| allowed == tenant) {
+            return if allowed.iter().any(|item| item == tenant) {
                 Ok(tenant.to_string())
             } else {
                 Err(TenantError::NotAllowed)
             };
         }
-        match self.tenants.len() {
-            0 if self.cred_scoped => Err(TenantError::NotAllowed),
-            0 => default_tenant
+        match allowed {
+            // 凭据显式收窄到空：这里回落 `default_tenant` 就是反向放宽（最宽的那条路）。
+            [] if self.credential_scoped() => Err(TenantError::NotAllowed),
+            [] => default_tenant
                 .map(str::to_string)
                 .ok_or(TenantError::Required),
-            1 => Ok(self.tenants[0].clone()),
+            [only] => Ok(only.clone()),
             _ => Err(TenantError::Required),
         }
     }
@@ -1057,8 +1142,11 @@ endpoint = "https://field.internal:18802/api/v1/internal/credentials"
             &["c-001".to_string(), "c-002".to_string()],
             Some("c-001"),
         );
-        assert!(!principal.cred_scoped);
-        assert_eq!(principal.tenants, vec!["c-001", "c-002"]);
+        assert!(!principal.credential_scoped());
+        assert_eq!(
+            principal.tenants(),
+            &["c-001".to_string(), "c-002".to_string()][..]
+        );
         assert_eq!(
             principal.resolve_tenant(None, Some("c-001")),
             Err(TenantError::Required)
@@ -1083,8 +1171,8 @@ endpoint = "https://field.internal:18802/api/v1/internal/credentials"
             &station,
             Some("c-001"),
         );
-        assert!(p1.cred_scoped);
-        assert_eq!(p1.tenants, vec!["c-001"]);
+        assert!(p1.credential_scoped());
+        assert_eq!(p1.tenants(), &["c-001".to_string()][..]);
         assert_eq!(
             p1.resolve_tenant(None, Some("c-001")),
             Ok("c-001".to_string())
@@ -1104,8 +1192,8 @@ endpoint = "https://field.internal:18802/api/v1/internal/credentials"
             &station,
             Some("c-001"),
         );
-        assert!(p_disjoint.cred_scoped);
-        assert!(p_disjoint.tenants.is_empty());
+        assert!(p_disjoint.credential_scoped());
+        assert!(p_disjoint.tenants().is_empty());
         assert_eq!(
             p_disjoint.resolve_tenant(None, Some("c-001")),
             Err(TenantError::NotAllowed)
@@ -1127,6 +1215,22 @@ endpoint = "https://field.internal:18802/api/v1/internal/credentials"
         );
         assert_eq!(
             p_empty.resolve_tenant(None, Some("c-001")),
+            Err(TenantError::NotAllowed)
+        );
+
+        // 站点连兜底租户都没有（配置层不会放进来）：令牌里的客户也不能凭空生效。
+        let p_unbounded = Principal::from_caller(
+            Caller {
+                subject: "wist-mcp".to_string(),
+                roles: vec!["read".to_string()],
+                scoped_tenants: Some(vec!["c-001".to_string()]),
+            },
+            &[],
+            None,
+        );
+        assert!(p_unbounded.tenants().is_empty());
+        assert_eq!(
+            p_unbounded.resolve_tenant(None, None),
             Err(TenantError::NotAllowed)
         );
     }
@@ -1174,14 +1278,16 @@ endpoint = "https://field.internal:18802/api/v1/internal/credentials"
         })
         .expect("build runtime");
 
-        let caller = runtime.verify("wcr_scoped_field_tok").expect("verify token");
+        let caller = runtime
+            .verify("wcr_scoped_field_tok")
+            .expect("verify token");
         assert_eq!(caller.scoped_tenants, Some(vec!["c-001".to_string()]));
         let principal = Principal::from_caller(
             caller,
             &["c-001".to_string(), "c-002".to_string()],
             Some("c-001"),
         );
-        assert_eq!(principal.tenants, vec!["c-001"]);
+        assert_eq!(principal.tenants(), &["c-001".to_string()][..]);
         assert_eq!(
             principal.resolve_tenant(Some("c-002"), Some("c-001")),
             Err(TenantError::NotAllowed)

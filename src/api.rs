@@ -289,26 +289,37 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
     .into_response()
 }
 
-/// 展示给运维的「数据面接入」：写端点 + 可直接 copy 的 wparse 配置。
-///
-/// **不回传站点 token**，只回占位符。
 /// `GET /api/session`：把调用方能选的客户如实告诉前端。
 ///
 /// 不返回“默认客户”——单客户站点前端不需要选择器（`tenants` 为空或只有一项），
 /// 多客户站点必须由用户显式选（不带 `?tenant=` 一律 400）。
+///
+/// **凭据声明了 `resources.tenants` 却与本部署不相交时回 403**：空集合在前端代表
+/// “不用选”（单客户站点），把它当成同一种状态回出去，页面会看着正常、之后每个请求都被拒。
 async fn session(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let principal = match authorize_principal(&state, &headers) {
         Ok(principal) => principal,
         Err(response) => return *response,
     };
+    if principal.credential_scoped() && principal.tenants().is_empty() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "credential_tenant_scope_empty",
+            "this access token grants no customer on this deployment: fix the token's \
+             `resources.tenants` (or this deployment's allowed tenants), then sign in again",
+        );
+    }
     Json(json!({
         "subject": principal.subject,
         "roles": principal.roles,
-        "tenants": principal.tenants,
+        "tenants": principal.tenants(),
     }))
     .into_response()
 }
 
+/// 展示给运维的「数据面接入」：写端点 + 可直接 copy 的 wparse 配置。
+///
+/// **不回传站点 token**，只回占位符。
 async fn integration(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -819,10 +830,11 @@ fn require_operator(
     require_principal(state, headers).map(|principal| Some(principal.subject))
 }
 
-/// 真正的校验：返回调用方主体（subject / roles / 可选客户集合）。
+/// 真正的校验：返回调用方主体（subject / roles / 可看哪些客户）。
 ///
-/// `tenants` 来自**配置**（`evidence.allowed_tenants`）—— 本期与凭据无关；
-/// M2 把这一行换成读凭据的 `resources.tenants` 即可，其它调用点不变。
+/// - `ingress`：作用域就是站点配置（入口已认证，没有凭据范围）；
+/// - `cred`：作用域 = 令牌的 `resources.tenants` ∩ 站点配置（仅收窄、不放宽）；
+///   没声明 `resources.tenants` 的令牌保持 M1.5 的旧行为（站点集合）。
 fn require_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, OperatorError> {
     match state.config.auth.mode {
         AuthMode::Ingress => {
@@ -833,12 +845,11 @@ fn require_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal,
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
             match value {
-                Some(operator) => Ok(Principal {
-                    subject: operator.to_string(),
-                    roles: Vec::new(),
-                    tenants: state.config.evidence.allowed_tenants.clone(),
-                    cred_scoped: false,
-                }),
+                Some(operator) => Ok(Principal::station(
+                    operator.to_string(),
+                    Vec::new(),
+                    state.config.evidence.allowed_tenants.clone(),
+                )),
                 None => Err(OperatorError::MissingHeader(name.clone())),
             }
         }

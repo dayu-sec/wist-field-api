@@ -100,9 +100,13 @@ pub struct EvidenceConfig {
     /// **不返回给前端**：前端只拿到 `tenants` 集合（见 `/api/session`），
     /// 不允许它猜一个默认值 —— 那类“默认选第一个”正是越权/看错客户的来源。
     pub default_tenant: Option<String>,
-    /// 多客户：当前令牌可切的客户集合（M1.5 来自配置；M2 换成凭据的 `resources.tenants`）。
+    /// 多客户：**本部署服务的**客户集合（白名单 / 上限），不是「调用方能看什么」。
     ///
-    /// 空 = 单客户站点（行为与旧版完全一致）。
+    /// 调用方的生效集合 = 本集合 ∩ 凭据的 `resources.tenants`（见 `Principal::from_caller`）；
+    /// 令牌没有声明 `resources.tenants` 时就是本集合（M1.5 的旧行为），
+    /// 声明了但一个都不相交时是「什么都看不到」（fail-closed，不回落到 `default_tenant`）。
+    ///
+    /// 空 = 单客户站点（由 `default_tenant` 兜底）。
     pub allowed_tenants: Vec<String>,
     pub scopes: Vec<String>,
     pub max_sensitivity: String,
