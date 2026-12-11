@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 0.8.7 · 2026-12-11
+
+- OpenAPI 文档补上 `plane`（`/api/flows` 支持 `internet|full|all`，`/api/flows/peers` 只支持
+  `internet|full`）。**行为无变化**：BFF 一直把未识别参数原样透传，取值白名单在证据服务（0.7.0 起）。
+- 契约测试补两条：`plane` 原样到达上游（列表与对端反查各一）。
+
 ## 0.8.6 · 2026-12-08
 
 - **「采集目标」不再把丢弃算进去**：`agent_collect_targets` 按 outcome 展开时，以前

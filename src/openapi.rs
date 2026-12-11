@@ -194,7 +194,8 @@ pub fn evidence() -> Value {
                 "get": {
                     "summary": "主机流记录（按时间倒序）",
                     "description": "透传证据读口的 `/internal/flows`。方向相对主机（`out` = 主机外发）。\
-                                    口径：只采一端是公网的连接，所以「持续零记录」是正常结果，不是采集故障。",
+                                    默认看公网面（只采一端是公网的连接），所以「持续零记录」是正常结果，不是采集故障；\
+                                    `plane=full` 看平台指定网卡的全流量面，两族字节不得相加。",
                     "tags": ["主机流量"],
                     "parameters": [
                         { "name": "host_id", "in": "query", "required": false, "description": "只看这台主机；留空为全部。", "schema": { "type": "string" } },
@@ -203,6 +204,7 @@ pub fn evidence() -> Value {
                         { "name": "protocol", "in": "query", "required": false, "schema": { "type": "string", "enum": ["1", "6", "17", "58"] } },
                         { "name": "exclude", "in": "query", "required": false, "description": "逗号分隔的排除地址：源 / 宿任一侧命中就不返回。逐项校验，非法 IP 回 400。", "schema": { "type": "string" } },
                         { "name": "bytes_gt", "in": "query", "required": false, "description": "字节下限：只返回 bytes 严格大于该值的行。非负整数，非法值回 400。", "schema": { "type": "integer", "minimum": 0 } },
+                        { "name": "plane", "in": "query", "required": false, "description": "观测面：`internet`（默认，只留一端是公网）/ `full`（网卡全流量，不做地址过滤，不得与前者相加）/ `all`（两个面都回，仅列表）。", "schema": { "type": "string", "enum": ["internet", "full", "all"], "default": "internet" } },
                         { "name": "since", "in": "query", "required": false, "description": "RFC 3339；缺省 `until - 1h`。", "schema": { "type": "string", "format": "date-time" } },
                         { "name": "until", "in": "query", "required": false, "description": "RFC 3339，半开区间上界；缺省现在。窗最长 31 天。", "schema": { "type": "string", "format": "date-time" } },
                         { "name": "limit", "in": "query", "required": false, "description": "每页条数，缺省 500，最大 5000。", "schema": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 500 } },
@@ -224,6 +226,7 @@ pub fn evidence() -> Value {
                     "tags": ["主机流量"],
                     "parameters": [
                         { "name": "addr", "in": "query", "required": true, "description": "对端 IP（必须是合法地址）。", "schema": { "type": "string" } },
+                        { "name": "plane", "in": "query", "required": false, "description": "只看一个观测面：`internet`（默认）/ `full`。不支持 `all` —— 两个面在同一个对端上会有逐字相同的窗口，混在一起会把同一批字节算两遍。", "schema": { "type": "string", "enum": ["internet", "full"], "default": "internet" } },
                         { "name": "since", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
                         { "name": "until", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
                         { "name": "limit", "in": "query", "required": false, "description": "最多多少台主机，缺省 / 上限 200。", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 200 } }

@@ -341,6 +341,16 @@ async fn flow_queries_reach_the_evidence_read_port() {
     assert_eq!(body["seen_query"], "host_id=host-1&limit=2");
     assert_eq!(body["seen_tenant"], "t-001");
 
+    // `plane` 也原样透传：BFF 不维护第二份取值白名单，定义在证据服务（非法值由它回 400）。
+    let request = Request::builder()
+        .uri("/api/flows?plane=all&host_id=host-1")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["seen_query"], "plane=all&host_id=host-1");
+
     // `tenant` 先拆出来校验：越界客户与证据接口同一道闸。
     let request = Request::builder()
         .uri("/api/flows?tenant=t-999&host_id=host-1")
@@ -360,6 +370,16 @@ async fn flow_queries_reach_the_evidence_read_port() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["seen_query"], "addr=1.1.1.1");
     assert_eq!(body["seen_tenant"], "t-001");
+
+    // 对端反查的平面同样透传（`all` 由证据服务拒，BFF 不替它判）。
+    let request = Request::builder()
+        .uri("/api/flows/peers?addr=1.1.1.1&plane=full")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["seen_query"], "addr=1.1.1.1&plane=full");
 }
 
 #[tokio::test]
@@ -477,6 +497,34 @@ async fn evidence_openapi_describes_the_browser_facing_read_surface() {
     assert_eq!(
         body["paths"]["/api/evidence"]["get"]["parameters"][0]["name"],
         "cmd_id"
+    );
+    // 流记录的「观测面」：列表支持 all，对端反查**不支持**（两族相加）。
+    let params = |path: &str| -> Vec<Value> {
+        body["paths"][path]["get"]["parameters"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let plane = |path: &str| -> Value {
+        params(path)
+            .into_iter()
+            .find(|item| item["name"] == "plane")
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(
+        plane("/api/flows")["schema"]["enum"],
+        json!(["internet", "full", "all"]),
+        "列表 plane 要写成三个取值"
+    );
+    assert_eq!(
+        plane("/api/flows")["schema"]["default"],
+        json!("internet"),
+        "缺省保持历史口径（一端是公网）"
+    );
+    assert_eq!(
+        plane("/api/flows/peers")["schema"]["enum"],
+        json!(["internet", "full"]),
+        "对端反查不能收 `all`：那正是两族相加"
     );
     assert_eq!(
         body["paths"]["/api/evidence/{cmd_id}:presign"]["post"]["responses"]["200"]["content"]["application/json"]
