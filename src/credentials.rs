@@ -187,9 +187,11 @@ impl CredentialRuntime {
             );
             return Err(VerifyError::RoleRequired);
         }
+        let scoped_tenants = credential.resources.get("tenants").cloned();
         Ok(Caller {
             subject: credential.subject.clone(),
             roles: credential.roles.clone(),
+            scoped_tenants,
         })
     }
 
@@ -242,19 +244,21 @@ impl CredentialRuntime {
 pub struct Caller {
     pub subject: String,
     pub roles: Vec<String>,
+    /// Optional tenant scope extracted from `wist-cred` `resources.tenants`.
+    pub scoped_tenants: Option<Vec<String>>,
 }
 
 /// 一次请求的调用方（**服务端算出来的**身份，不是浏览器自述）。
 ///
-/// `tenants` 决定“这次能看哪个客户”。M1.5 的来源是配置（`evidence.allowed_tenants`），
-/// M2 会换成凭据里的 `resources.tenants` —— 只有这一处数据源变，下面的 `resolve_tenant`
-/// 与所有读路径的校验点不变。
+/// `tenants` 来自站点允许集合与凭据 `resources.tenants` 的交集（仅收窄、不放宽）。
 #[derive(Debug, Clone)]
 pub struct Principal {
     pub subject: String,
     pub roles: Vec<String>,
-    /// 可选客户集合。**空 = 单客户站点**（由配置的 `default_tenant` 兜底）。
+    /// 可选客户集合。仅当 `!cred_scoped && tenants.is_empty()` 时退回单客户兜底 `default_tenant`。
     pub tenants: Vec<String>,
+    /// 凭据显式声明了 `resources.tenants`：空交集必须 fail-closed（绝不回落 `default_tenant`）。
+    pub cred_scoped: bool,
 }
 
 /// 选客户失败的两类原因（对外分别是 400 / 403）。
@@ -267,9 +271,59 @@ pub enum TenantError {
 }
 
 impl Principal {
+    /// 基于已验证凭据与站点租户配置构造 `Principal`（令牌只能收窄，不能越出站点配置）。
+    pub fn from_caller(
+        caller: Caller,
+        station_allowed_tenants: &[String],
+        default_tenant: Option<&str>,
+    ) -> Self {
+        let Some(token_tenants) = caller.scoped_tenants else {
+            return Self {
+                subject: caller.subject,
+                roles: caller.roles,
+                tenants: station_allowed_tenants.to_vec(),
+                cred_scoped: false,
+            };
+        };
+
+        let ceiling: Vec<&str> = if !station_allowed_tenants.is_empty() {
+            station_allowed_tenants
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .collect()
+        } else if let Some(def) = default_tenant.map(str::trim).filter(|v| !v.is_empty()) {
+            vec![def]
+        } else {
+            Vec::new()
+        };
+
+        let mut effective = Vec::new();
+        for raw in token_tenants {
+            let tenant = raw.trim();
+            if tenant.is_empty() {
+                continue;
+            }
+            if !ceiling.is_empty() && !ceiling.contains(&tenant) {
+                continue;
+            }
+            if !effective.iter().any(|seen| seen == tenant) {
+                effective.push(tenant.to_string());
+            }
+        }
+
+        Self {
+            subject: caller.subject,
+            roles: caller.roles,
+            tenants: effective,
+            cred_scoped: true,
+        }
+    }
+
     /// 定下这次请求用哪个客户。
     ///
-    /// 顺序：显式指定（必须在集合内）→ 集合只有一个就自动用 → 否则用兜底租户（仅单客户站点）。
+    /// 顺序：显式指定（必须在集合内）→ 集合只有一个就自动用 → 否则（若非 cred 显式收窄）用兜底租户。
     /// 多客户不带 `tenant` 一律拒，不“默认取第一个”：那类退化正是看错客户/越权的来源。
     pub fn resolve_tenant(
         &self,
@@ -285,6 +339,7 @@ impl Principal {
             };
         }
         match self.tenants.len() {
+            0 if self.cred_scoped => Err(TenantError::NotAllowed),
             0 => default_tenant
                 .map(str::to_string)
                 .ok_or(TenantError::Required),
@@ -989,5 +1044,147 @@ endpoint = "https://field.internal:18802/api/v1/internal/credentials"
         )
         .expect_err("must refuse");
         assert!(error.contains("unresolved environment variable"), "{error}");
+    }
+
+    #[test]
+    fn caller_without_resources_tenants_keeps_station_tenants() {
+        let principal = Principal::from_caller(
+            Caller {
+                subject: "alice".to_string(),
+                roles: vec!["read".to_string()],
+                scoped_tenants: None,
+            },
+            &["c-001".to_string(), "c-002".to_string()],
+            Some("c-001"),
+        );
+        assert!(!principal.cred_scoped);
+        assert_eq!(principal.tenants, vec!["c-001", "c-002"]);
+        assert_eq!(
+            principal.resolve_tenant(None, Some("c-001")),
+            Err(TenantError::Required)
+        );
+        assert_eq!(
+            principal.resolve_tenant(Some("c-002"), Some("c-001")),
+            Ok("c-002".to_string())
+        );
+    }
+
+    #[test]
+    fn caller_with_resources_tenants_narrows_and_fails_closed() {
+        let station = vec!["c-001".to_string(), "c-002".to_string()];
+
+        // 令牌限定到 c-001，同时尝试越权加带 c-999 -> 被站点配置裁剪为仅剩 c-001。
+        let p1 = Principal::from_caller(
+            Caller {
+                subject: "wist-mcp".to_string(),
+                roles: vec!["read".to_string()],
+                scoped_tenants: Some(vec!["c-001".to_string(), "c-999".to_string()]),
+            },
+            &station,
+            Some("c-001"),
+        );
+        assert!(p1.cred_scoped);
+        assert_eq!(p1.tenants, vec!["c-001"]);
+        assert_eq!(
+            p1.resolve_tenant(None, Some("c-001")),
+            Ok("c-001".to_string())
+        );
+        assert_eq!(
+            p1.resolve_tenant(Some("c-002"), Some("c-001")),
+            Err(TenantError::NotAllowed)
+        );
+
+        // 令牌限定了与站点不相交的租户 -> 空交集必须 fail-closed，绝不回落到 default_tenant。
+        let p_disjoint = Principal::from_caller(
+            Caller {
+                subject: "wist-mcp".to_string(),
+                roles: vec!["read".to_string()],
+                scoped_tenants: Some(vec!["c-other".to_string()]),
+            },
+            &station,
+            Some("c-001"),
+        );
+        assert!(p_disjoint.cred_scoped);
+        assert!(p_disjoint.tenants.is_empty());
+        assert_eq!(
+            p_disjoint.resolve_tenant(None, Some("c-001")),
+            Err(TenantError::NotAllowed)
+        );
+        assert_eq!(
+            p_disjoint.resolve_tenant(Some("c-001"), Some("c-001")),
+            Err(TenantError::NotAllowed)
+        );
+
+        // 令牌显式给了空的 resources.tenants: [] -> 同样 fail-closed。
+        let p_empty = Principal::from_caller(
+            Caller {
+                subject: "wist-mcp".to_string(),
+                roles: vec!["read".to_string()],
+                scoped_tenants: Some(Vec::new()),
+            },
+            &[],
+            Some("c-001"),
+        );
+        assert_eq!(
+            p_empty.resolve_tenant(None, Some("c-001")),
+            Err(TenantError::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn peer_verify_extracts_resources_tenants_from_store() {
+        let dir = temp_dir("cred-resources-tenants");
+        write_materials(&dir);
+        let store_path = dir.join("credentials.json");
+        let cred_toml = dir.join("cred.toml");
+        std::fs::write(
+            &cred_toml,
+            format!(
+                "{VERIFY}\n[identity]\ncert = \"server.crt\"\nkey = \"server.key\"\nclient_ca = \"client-ca.pem\"\n"
+            ),
+        )
+        .expect("write cred.toml");
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs() as i64;
+        let store_json = serde_json::json!({
+            "revision": 1,
+            "credentials": [{
+                "credential_id": "cred_field_1",
+                // sha256("wcr_scoped_field_tok")
+                "digest": "sha256:0c5e76aae6372158235b83e43eed69bd1f4389f385ee9a6b60f72700e8707e81",
+                "subject": "wist-mcp",
+                "roles": ["read"],
+                "resources": { "tenants": ["c-001"] },
+                "audience": "wist-field-api",
+                "issued_at": now,
+                "expires_at": now + 3600,
+                "revision": 1
+            }]
+        });
+        std::fs::write(&store_path, store_json.to_string()).expect("write store");
+
+        let runtime = build(&CredentialsConfig {
+            file: cred_toml,
+            listen_addr: "127.0.0.1:0".to_string(),
+            store_path,
+            required_roles: vec!["read".to_string()],
+        })
+        .expect("build runtime");
+
+        let caller = runtime.verify("wcr_scoped_field_tok").expect("verify token");
+        assert_eq!(caller.scoped_tenants, Some(vec!["c-001".to_string()]));
+        let principal = Principal::from_caller(
+            caller,
+            &["c-001".to_string(), "c-002".to_string()],
+            Some("c-001"),
+        );
+        assert_eq!(principal.tenants, vec!["c-001"]);
+        assert_eq!(
+            principal.resolve_tenant(Some("c-002"), Some("c-001")),
+            Err(TenantError::NotAllowed)
+        );
     }
 }
