@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post, put};
 use serde_json::json;
 
 use crate::config::{AuthMode, Config};
@@ -68,6 +69,27 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/atlas/hosts/{host_id}/retire",
             post(proxy_atlas_retire),
+        )
+        // 业务单元写面：每条都是显式路径，不放开通配。
+        .route(
+            "/api/atlas/business-units",
+            post(proxy_atlas_create_business_unit),
+        )
+        .route(
+            "/api/atlas/business-units/{unit_id}",
+            patch(proxy_atlas_update_business_unit),
+        )
+        .route(
+            "/api/atlas/business-units/{unit_id}/retire",
+            post(proxy_atlas_retire_business_unit),
+        )
+        .route(
+            "/api/atlas/business-memberships",
+            put(proxy_atlas_upsert_business_membership),
+        )
+        .route(
+            "/api/atlas/business-memberships/{membership_id}",
+            delete(proxy_atlas_close_business_membership),
         )
         // 主机流记录：只读查询，经证据读口的 `/internal/flows*`（写在数据面直投，不经 BFF）。
         // 静态段声明在前，与上方证据路由同一顺序约定。
@@ -804,6 +826,206 @@ fn is_uuid_like(value: &str) -> bool {
     value.len() == 36
         && value.matches('-').count() == 4
         && value.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+}
+
+/// 业务单元写代理的公共实现。
+///
+/// 三条纪律：
+/// 1. 只走显式路由，不通配；
+/// 2. 身份由 BFF 注入 `X-Actor`，浏览器不能自报；
+/// 3. 客户由 BFF 校验后追加，浏览器传的值不直接透传。
+async fn forward_atlas_write(
+    state: AppState,
+    headers: HeaderMap,
+    method: reqwest::Method,
+    path: &str,
+    query: Option<&str>,
+    body: Bytes,
+) -> Response {
+    let principal = match authorize_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(response) => return *response,
+    };
+    let Some(atlas) = state.config.atlas.as_ref() else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "atlas_not_configured",
+            "this service has no atlas.base_url configured",
+        );
+    };
+    if !atlas.write_roles.is_empty()
+        && !atlas
+            .write_roles
+            .iter()
+            .any(|required| principal.roles.iter().any(|role| role == required))
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "atlas_write_forbidden",
+            "the caller's roles do not allow atlas writes",
+        );
+    }
+    let tenant = match tenant_from_query(&state, &principal, query) {
+        Ok(tenant) => tenant,
+        Err(err) => return tenant_error(err),
+    };
+    let (_, rest_query) = split_tenant(query.unwrap_or(""));
+    let mut url = format!(
+        "{}/api/{path}",
+        atlas.base_url.trim_end_matches('/')
+    );
+    let mut parts: Vec<String> = Vec::new();
+    if !rest_query.is_empty() {
+        parts.push(rest_query);
+    }
+    parts.push(format!("tenant={}", urlencode_component(&tenant)));
+    url.push('?');
+    url.push_str(&parts.join("&"));
+
+    let mut request = state
+        .http
+        .request(method, &url)
+        .header("x-actor", principal.subject.clone());
+    if let Some(token) = atlas.auth_token.as_deref() {
+        request = request.bearer_auth(token);
+    }
+    if !body.is_empty() {
+        request = request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body);
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(err) => return upstream_failed(err.to_string()),
+    };
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let body = match response.bytes().await {
+        Ok(body) => body,
+        Err(err) => return upstream_failed(err.to_string()),
+    };
+    let mut response = (status, body).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/json")),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn proxy_atlas_create_business_unit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::POST,
+        "business-units",
+        query.as_deref(),
+        body,
+    )
+    .await
+}
+
+async fn proxy_atlas_update_business_unit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(unit_id): Path<String>,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    if !is_uuid_like(&unit_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid business unit id",
+        );
+    }
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::PATCH,
+        &format!("business-units/{unit_id}"),
+        query.as_deref(),
+        body,
+    )
+    .await
+}
+
+async fn proxy_atlas_retire_business_unit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(unit_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if !is_uuid_like(&unit_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid business unit id",
+        );
+    }
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::POST,
+        &format!("business-units/{unit_id}/retire"),
+        query.as_deref(),
+        Bytes::new(),
+    )
+    .await
+}
+
+async fn proxy_atlas_upsert_business_membership(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::PUT,
+        "business-memberships",
+        query.as_deref(),
+        body,
+    )
+    .await
+}
+
+async fn proxy_atlas_close_business_membership(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(membership_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if !is_uuid_like(&membership_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid membership id",
+        );
+    }
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::DELETE,
+        &format!("business-memberships/{membership_id}"),
+        query.as_deref(),
+        Bytes::new(),
+    )
+    .await
 }
 
 async fn presign_evidence(

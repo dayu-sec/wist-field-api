@@ -46,6 +46,9 @@ timeout_secs = 10
 # 读接口令牌：atlas 从 0.3.4 起要求 `Authorization: Bearer`（BFF 是唯一会发它的调用方）。
 # 值只放密钥文件/环境变量，不写在这里。
 # auth_token = "${SEC_ATLAS_API_TOKEN}"
+# 业务单元写权限：命不中就不允许创建 / 编辑 / 归属 / 退役。
+# 空 = 不做额外角色校验（兼容旧部署；生产建议配一个写角色）。
+# write_roles = ["write"]
 
 # 「数据面接入」页展示的写端点 + `/api/health` 的接口探活。
 # sink_url 是**数据面视角**的地址（BFF 到不了）；探活另配 sink_health_url。

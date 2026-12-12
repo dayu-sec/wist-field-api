@@ -123,6 +123,8 @@ pub struct EvidenceConfig {
 pub struct AtlasConfig {
     /// 资产拓扑读接口（`/healthz`、`/api/*`）。
     pub base_url: String,
+    /// 允许写业务单元的角色。空 = 不做额外角色校验（兼容旧部署）。
+    pub write_roles: Vec<String>,
     /// 读接口的令牌（atlas 的 `WIST_ATLAS_TOKEN`）。
     ///
     /// atlas 从 0.3.4 起读接口要 `Authorization: Bearer`；BFF 是唯一会发这个头的调用方
@@ -374,6 +376,8 @@ struct RawAtlas {
     auth_token: String,
     #[serde(default)]
     sink_url: String,
+    #[serde(default)]
+    write_roles: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -490,19 +494,29 @@ impl RawConfig {
                 timeout_secs: self.evidence.timeout_secs,
             },
             atlas: match self.atlas {
-                Some(atlas) => Some(AtlasConfig {
-                    base_url: expand(env, &atlas.base_url)?,
-                    auth_token: if atlas.auth_token.trim().is_empty() {
-                        None
-                    } else {
-                        Some(expand(env, &atlas.auth_token)?)
-                    },
-                    sink_url: if atlas.sink_url.trim().is_empty() {
-                        None
-                    } else {
-                        Some(expand(env, &atlas.sink_url)?)
-                    },
-                }),
+                Some(atlas) => {
+                    let mut write_roles = Vec::new();
+                    for role in &atlas.write_roles {
+                        let role = expand(env, role)?.trim().to_string();
+                        if !role.is_empty() {
+                            write_roles.push(role);
+                        }
+                    }
+                    Some(AtlasConfig {
+                        base_url: expand(env, &atlas.base_url)?,
+                        write_roles,
+                        auth_token: if atlas.auth_token.trim().is_empty() {
+                            None
+                        } else {
+                            Some(expand(env, &atlas.auth_token)?)
+                        },
+                        sink_url: if atlas.sink_url.trim().is_empty() {
+                            None
+                        } else {
+                            Some(expand(env, &atlas.sink_url)?)
+                        },
+                    })
+                }
                 None => None,
             },
             metrics: match self.metrics {

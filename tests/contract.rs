@@ -587,7 +587,7 @@ async fn health_reports_unconfigured_domains() {
 async fn interfaces_are_probed_when_configured() {
     let base = spawn_stub().await;
     let mut cfg = config(base.clone(), AuthMode::Ingress);
-    cfg.atlas = Some(AtlasConfig {
+    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
         base_url: base.clone(),
         auth_token: None,
         sink_url: None,
@@ -720,7 +720,7 @@ async fn metrics_block_is_null_when_no_dataplane_address_is_configured() {
 async fn atlas_is_probed_when_configured() {
     let base = spawn_stub().await;
     let mut cfg = config(base.clone(), AuthMode::Ingress);
-    cfg.atlas = Some(AtlasConfig {
+    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
@@ -934,7 +934,7 @@ async fn write_interface_reports_the_probe() {
 async fn atlas_reads_go_through_the_bff() {
     let base = spawn_stub().await;
     let mut cfg = config(base.clone(), AuthMode::Ingress);
-    cfg.atlas = Some(AtlasConfig {
+    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
@@ -1522,7 +1522,7 @@ async fn atlas_proxy_forwards_the_validated_tenant() {
         Some("t-001"),
         &["t-001", "t-002"],
     );
-    cfg.atlas = Some(AtlasConfig {
+    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
@@ -1551,7 +1551,7 @@ async fn atlas_proxy_requires_a_tenant_on_multi_customer_sites() {
         Some("t-001"),
         &["t-001", "t-002"],
     );
-    cfg.atlas = Some(AtlasConfig {
+    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
@@ -1572,7 +1572,7 @@ async fn atlas_proxy_rejects_a_tenant_outside_the_set() {
         Some("t-001"),
         &["t-001", "t-002"],
     );
-    cfg.atlas = Some(AtlasConfig {
+    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
@@ -1595,7 +1595,7 @@ async fn atlas_proxy_still_works_with_a_single_customer() {
     // 单客户站点（含“白名单里只有一个客户”的站点）不需要显式选客户。
     let base = spawn_stub().await;
     let mut cfg = config_with_tenants(base.clone(), AuthMode::Ingress, Some("t-001"), &["t-001"]);
-    cfg.atlas = Some(AtlasConfig {
+    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
