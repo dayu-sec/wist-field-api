@@ -72,6 +72,23 @@ async fn stub_list(headers: HeaderMap, RawQuery(query): RawQuery) -> axum::Json<
     }))
 }
 
+/// 写代理的桩：把上游真正收到的路径 / query / 身份头回显回来。
+async fn stub_echo(
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> axum::Json<Value> {
+    axum::Json(json!({
+        "status": "ok",
+        "data": {
+            "uri": uri.path(),
+            "query": query,
+            "actor": headers.get("x-actor").and_then(|value| value.to_str().ok()),
+            "has_authorization": headers.get("authorization").is_some(),
+        }
+    }))
+}
+
 async fn stub_get(Path(artifact_id): Path<String>) -> axum::Json<Value> {
     axum::Json(json!({ "artifact_id": artifact_id, "kind": "investigation_report" }))
 }
@@ -230,13 +247,24 @@ async fn spawn_stub_full(healthz_body: Value, vm_labels: Vec<String>) -> String 
         // 写路由就挂在同名静态路径上 —— 这里能拿到 200 才能证明 GET 没被写路由遮掉。
         .route(
             "/api/business-units",
-            get(|| async { axum::Json(json!({ "status": "ok", "units": [] })) })
-                .post(|| async { axum::Json(json!({ "status": "ok" })) }),
+            get(|| async { axum::Json(json!({ "status": "ok", "units": [] })) }).post(stub_echo),
+        )
+        .route(
+            "/api/business-units/{unit_id}",
+            get(stub_echo).patch(stub_echo),
+        )
+        .route(
+            "/api/business-units/{unit_id}/retire",
+            axum::routing::post(stub_echo),
         )
         .route(
             "/api/business-memberships",
             get(|| async { axum::Json(json!({ "status": "ok", "memberships": [] })) })
-                .put(|| async { axum::Json(json!({ "status": "ok" })) }),
+                .put(stub_echo),
+        )
+        .route(
+            "/api/business-memberships/{membership_id}",
+            axum::routing::delete(stub_echo),
         )
         .route("/internal/evidence", get(stub_list))
         .route("/internal/flows", get(stub_flows))
@@ -1783,6 +1811,27 @@ fn cred_app(
     scoped_tenants: Option<&[&str]>,
     require_tenant_scope: bool,
 ) -> (Router, std::path::PathBuf) {
+    cred_app_with(
+        base,
+        allowed,
+        token,
+        &["read"],
+        scoped_tenants,
+        require_tenant_scope,
+        None,
+    )
+}
+
+/// 和 `cred_app` 相同，但可以指定令牌角色和 atlas 配置（写面角色判权用）。
+fn cred_app_with(
+    base: String,
+    allowed: &[&str],
+    token: &str,
+    roles: &[&str],
+    scoped_tenants: Option<&[&str]>,
+    require_tenant_scope: bool,
+    atlas: Option<AtlasConfig>,
+) -> (Router, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "wist-field-api-cred-scope-{}-{}",
         std::process::id(),
@@ -1795,9 +1844,16 @@ fn cred_app(
     write_cred_materials(&dir);
 
     let cred_file = dir.join("cred.toml");
+    // 已知角色要和令牌角色一致：`[verify].roles` 是服务端认得的那一档。
+    let known_roles = roles
+        .iter()
+        .map(|role| format!("\"{role}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     std::fs::write(
         &cred_file,
-        r#"
+        format!(
+            r#"
 [identity]
 cert = "server.crt"
 key = "server.key"
@@ -1806,8 +1862,9 @@ client_ca = "client-ca.pem"
 [verify]
 audience = "wist-field-api"
 allowed_issuers = ["wist-cred"]
-roles = ["read"]
-"#,
+roles = [{known_roles}]
+"#
+        ),
     )
     .expect("cred.toml");
 
@@ -1819,7 +1876,7 @@ roles = ["read"]
         "credential_id": "cred_field_1",
         "digest": format!("sha256:{}", wist_auth::sha256_hex(token)),
         "subject": "wist-mcp",
-        "roles": ["read"],
+        "roles": roles,
         "audience": "wist-field-api",
         "issued_at": now,
         "expires_at": now + 3600,
@@ -1845,6 +1902,7 @@ roles = ["read"]
 
     let mut cfg = config_with_tenants(base, AuthMode::Cred, allowed.first().copied(), allowed);
     cfg.auth.require_tenant_scope = require_tenant_scope;
+    cfg.atlas = atlas;
     let mut app_state = state(cfg);
     app_state.credentials = Some(Arc::new(runtime));
     (api::router(app_state), dir)
@@ -1997,4 +2055,201 @@ async fn a_token_without_a_tenant_scope_is_refused_when_the_deployment_requires_
     assert_eq!(body["seen_tenant"], "t-001");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn business_unit_writes_forward_actor_tenant_and_no_store() {
+    let base = spawn_stub().await;
+    let mut cfg = config(base.clone(), AuthMode::Ingress);
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: Vec::new(),
+        base_url: base,
+        auth_token: None,
+        sink_url: None,
+    });
+    let app = api::router(state(cfg));
+
+    let unit_id = "11111111-1111-4111-8111-111111111111";
+    let membership_id = "22222222-2222-4222-8222-222222222222";
+
+    async fn write_call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-console-operator", "zhangsan");
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(
+                body.map(|body| Body::from(body.to_string()))
+                    .unwrap_or_else(Body::empty),
+            )
+            .unwrap();
+        let response = app.clone().oneshot(request).await.expect("oneshot");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    // 建单元：上游收到的路径 / tenant / 身份头
+    let (status, headers, body) = write_call(
+        &app,
+        "POST",
+        "/api/atlas/business-units",
+        Some(r#"{"name":"电商事业部"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        headers
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(body["data"]["uri"], "/api/business-units");
+    assert_eq!(body["data"]["query"], "tenant=t-001");
+    assert_eq!(body["data"]["actor"], "zhangsan");
+
+    // PATCH / DELETE 的路径映射
+    let (status, _, body) = write_call(
+        &app,
+        "PATCH",
+        &format!("/api/atlas/business-units/{unit_id}"),
+        Some(r#"{"name":"改名"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["uri"],
+        format!("/api/business-units/{unit_id}")
+    );
+
+    let (status, _, body) = write_call(
+        &app,
+        "PUT",
+        "/api/atlas/business-memberships",
+        Some(r#"{"businessUnitId":"x"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["uri"], "/api/business-memberships");
+
+    let (status, _, body) = write_call(
+        &app,
+        "DELETE",
+        &format!("/api/atlas/business-memberships/{membership_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["uri"],
+        format!("/api/business-memberships/{membership_id}")
+    );
+    assert_eq!(body["data"]["actor"], "zhangsan");
+
+    // 不在本部署客户集合里的 tenant：写请求也必须拒绝，不能透传给 atlas。
+    let (status, _, body) = write_call(
+        &app,
+        "POST",
+        "/api/atlas/business-units?tenant=t-999",
+        Some(r#"{"name":"越权"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "tenant_not_allowed");
+}
+
+#[tokio::test]
+async fn business_unit_writes_are_forbidden_without_the_configured_role() {
+    let base = spawn_stub().await;
+    let mut cfg = config(base.clone(), AuthMode::Ingress);
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: vec!["ops".to_string()],
+        base_url: base,
+        auth_token: None,
+        sink_url: None,
+    });
+    let app = api::router(state(cfg));
+
+    // ingress 身份没有角色：写被拒，读不受影响。
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/atlas/business-units")
+            .header("x-console-operator", "zhangsan")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"x"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "atlas_write_forbidden");
+
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .uri("/api/atlas/business-units")
+            .header("x-console-operator", "zhangsan")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn business_unit_writes_pass_with_a_token_that_carries_the_role() {
+    let base = spawn_stub().await;
+    let atlas = AtlasConfig {
+        write_roles: vec!["write".to_string()],
+        base_url: base.clone(),
+        auth_token: Some("atlas-token".to_string()),
+        sink_url: None,
+    };
+    let (app, dir) = cred_app_with(
+        base,
+        &["t-001"],
+        "tok-write-1",
+        &["read", "write"],
+        Some(&["t-001"]),
+        true,
+        Some(atlas),
+    );
+
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/atlas/business-units")
+            .header("authorization", "Bearer tok-write-1")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"x"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 身份取自令牌 subject；atlas 的 Bearer 是 BFF 自己的，不是浏览器的。
+    assert_eq!(body["data"]["actor"], "wist-mcp");
+    assert_eq!(body["data"]["has_authorization"], true);
+    assert_eq!(body["data"]["query"], "tenant=t-001");
+
+    let _ = std::fs::remove_dir_all(dir);
 }
