@@ -9,10 +9,10 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{OriginalUri, Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{delete, get, post};
 use serde_json::json;
 
 use crate::config::{AuthMode, Config};
@@ -71,13 +71,15 @@ pub fn router(state: AppState) -> Router {
             post(proxy_atlas_retire),
         )
         // 业务单元写面：每条都是显式路径，不放开通配。
+        // 这些静态路径会遮住上面的 `/api/atlas/{*rest}` 通配（axum 静态段优先），
+        // 所以每条都必须把 GET 一起挂上，否则读列表/详情会被退化成 405。
         .route(
             "/api/atlas/business-units",
-            post(proxy_atlas_create_business_unit),
+            get(proxy_atlas_literal).post(proxy_atlas_create_business_unit),
         )
         .route(
             "/api/atlas/business-units/{unit_id}",
-            patch(proxy_atlas_update_business_unit),
+            get(proxy_atlas_literal).patch(proxy_atlas_update_business_unit),
         )
         .route(
             "/api/atlas/business-units/{unit_id}/retire",
@@ -85,7 +87,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/atlas/business-memberships",
-            put(proxy_atlas_upsert_business_membership),
+            get(proxy_atlas_literal).put(proxy_atlas_upsert_business_membership),
         )
         .route(
             "/api/atlas/business-memberships/{membership_id}",
@@ -669,7 +671,34 @@ async fn proxy_atlas(
     Path(rest): Path<String>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let principal = match authorize_principal(&state, &headers) {
+    proxy_atlas_read(&state, &headers, &rest, query.as_deref()).await
+}
+
+/// 显式路径上的 atlas 读代理（`/api/atlas/business-units` 这类）。
+///
+/// 这些路径同时也是写路由的挂载点，axum 静态段优先会遮住 `/api/atlas/{*rest}`，
+/// 所以 GET 必须自己挂一遍；路径从 `OriginalUri` 里还原，不再依赖通配提取器。
+async fn proxy_atlas_literal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let rest = uri
+        .path()
+        .strip_prefix("/api/atlas/")
+        .unwrap_or_default()
+        .to_string();
+    proxy_atlas_read(&state, &headers, &rest, query.as_deref()).await
+}
+
+async fn proxy_atlas_read(
+    state: &AppState,
+    headers: &HeaderMap,
+    rest: &str,
+    query: Option<&str>,
+) -> Response {
+    let principal = match authorize_principal(state, headers) {
         Ok(principal) => principal,
         Err(response) => return *response,
     };
@@ -692,12 +721,12 @@ async fn proxy_atlas(
     }
 
     // 选定本次客户：多客户站点必须显式带 `?tenant=`（与证据同一个出口，同一种错误码）。
-    let tenant = match tenant_from_query(&state, &principal, query.as_deref()) {
+    let tenant = match tenant_from_query(state, &principal, query) {
         Ok(tenant) => tenant,
         Err(err) => return tenant_error(err),
     };
     // `tenant` 是 BFF 的“选”，不是上游的过滤条件：先摘掉浏览器传的，再补上校验过的那个。
-    let (_, rest_query) = split_tenant(query.as_deref().unwrap_or(""));
+    let (_, rest_query) = split_tenant(query.unwrap_or(""));
 
     // atlas 的读接口都在 `/api/*` 下（写端点是 `/internal/atlas`）。
     // 前端看到的是 `/api/atlas/hosts`，到这里剩下 `hosts`，补回 `/api` 才是 atlas 的路径。
@@ -870,10 +899,7 @@ async fn forward_atlas_write(
         Err(err) => return tenant_error(err),
     };
     let (_, rest_query) = split_tenant(query.unwrap_or(""));
-    let mut url = format!(
-        "{}/api/{path}",
-        atlas.base_url.trim_end_matches('/')
-    );
+    let mut url = format!("{}/api/{path}", atlas.base_url.trim_end_matches('/'));
     let mut parts: Vec<String> = Vec::new();
     if !rest_query.is_empty() {
         parts.push(rest_query);

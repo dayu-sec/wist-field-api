@@ -226,6 +226,18 @@ async fn spawn_stub_full(healthz_body: Value, vm_labels: Vec<String>) -> String 
                 }))
             }),
         )
+        // 业务单元读接口。注意它们是 `/api/atlas` 通配下的**静态**路径，
+        // 写路由就挂在同名静态路径上 —— 这里能拿到 200 才能证明 GET 没被写路由遮掉。
+        .route(
+            "/api/business-units",
+            get(|| async { axum::Json(json!({ "status": "ok", "units": [] })) })
+                .post(|| async { axum::Json(json!({ "status": "ok" })) }),
+        )
+        .route(
+            "/api/business-memberships",
+            get(|| async { axum::Json(json!({ "status": "ok", "memberships": [] })) })
+                .put(|| async { axum::Json(json!({ "status": "ok" })) }),
+        )
         .route("/internal/evidence", get(stub_list))
         .route("/internal/flows", get(stub_flows))
         .route("/internal/flows/peers", get(stub_flows))
@@ -587,7 +599,8 @@ async fn health_reports_unconfigured_domains() {
 async fn interfaces_are_probed_when_configured() {
     let base = spawn_stub().await;
     let mut cfg = config(base.clone(), AuthMode::Ingress);
-    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: Vec::new(),
         base_url: base.clone(),
         auth_token: None,
         sink_url: None,
@@ -720,7 +733,8 @@ async fn metrics_block_is_null_when_no_dataplane_address_is_configured() {
 async fn atlas_is_probed_when_configured() {
     let base = spawn_stub().await;
     let mut cfg = config(base.clone(), AuthMode::Ingress);
-    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
@@ -934,7 +948,8 @@ async fn write_interface_reports_the_probe() {
 async fn atlas_reads_go_through_the_bff() {
     let base = spawn_stub().await;
     let mut cfg = config(base.clone(), AuthMode::Ingress);
-    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
@@ -977,6 +992,38 @@ async fn atlas_reads_go_through_the_bff() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "atlas_path_invalid");
+}
+
+#[tokio::test]
+async fn business_unit_reads_are_not_shadowed_by_their_write_routes() {
+    // 写面挂在 `/api/atlas/business-units` 这类静态路径上，而读面走 `/api/atlas/{*rest}` 通配。
+    // axum 静态段优先：写路由如果只挂 POST，同一路径的 GET 会变成 405，页面拉列表就挂了。
+    let base = spawn_stub().await;
+    let mut cfg = config(base.clone(), AuthMode::Ingress);
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: Vec::new(),
+        base_url: base,
+        auth_token: None,
+        sink_url: None,
+    });
+    let app = api::router(state(cfg));
+
+    for uri in [
+        "/api/atlas/business-units",
+        "/api/atlas/business-memberships",
+    ] {
+        let (status, body) = call(
+            &app,
+            Request::builder()
+                .uri(uri)
+                .header("x-console-operator", "zhangsan")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(body["status"], "ok", "{uri}: {body}");
+    }
 }
 
 /// 自注册闸门：没有 cred 材料时业务面一律 503，只留 `/__init`（与容器的 `/healthz`）。
@@ -1522,7 +1569,8 @@ async fn atlas_proxy_forwards_the_validated_tenant() {
         Some("t-001"),
         &["t-001", "t-002"],
     );
-    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
@@ -1551,7 +1599,8 @@ async fn atlas_proxy_requires_a_tenant_on_multi_customer_sites() {
         Some("t-001"),
         &["t-001", "t-002"],
     );
-    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
@@ -1572,7 +1621,8 @@ async fn atlas_proxy_rejects_a_tenant_outside_the_set() {
         Some("t-001"),
         &["t-001", "t-002"],
     );
-    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
@@ -1595,7 +1645,8 @@ async fn atlas_proxy_still_works_with_a_single_customer() {
     // 单客户站点（含“白名单里只有一个客户”的站点）不需要显式选客户。
     let base = spawn_stub().await;
     let mut cfg = config_with_tenants(base.clone(), AuthMode::Ingress, Some("t-001"), &["t-001"]);
-    cfg.atlas = Some(AtlasConfig { write_roles: Vec::new(),
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: Vec::new(),
         base_url: base,
         auth_token: None,
         sink_url: None,
