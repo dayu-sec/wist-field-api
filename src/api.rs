@@ -107,6 +107,24 @@ pub fn router(state: AppState) -> Router {
             "/api/atlas/secure-access-units/import-from-business-unit",
             post(proxy_atlas_import_secure_access_unit),
         )
+        // 全量导出（下游策略同步）：静态段，同样声明在 `{unit_id}` 之前。
+        .route(
+            "/api/atlas/secure-access-units/export",
+            get(proxy_atlas_literal),
+        )
+        // 安全访问系统（单元的上一层分组）：与单元同一套纪律。
+        .route(
+            "/api/atlas/secure-access-systems",
+            get(proxy_atlas_literal).post(proxy_atlas_create_secure_access_system),
+        )
+        .route(
+            "/api/atlas/secure-access-systems/{system_id}",
+            get(proxy_atlas_literal).patch(proxy_atlas_update_secure_access_system),
+        )
+        .route(
+            "/api/atlas/secure-access-systems/{system_id}/retire",
+            post(proxy_atlas_retire_secure_access_system),
+        )
         .route(
             "/api/atlas/secure-access-units/{unit_id}",
             get(proxy_atlas_literal).patch(proxy_atlas_update_secure_access_unit),
@@ -385,22 +403,31 @@ async fn api_status(State(state): State<AppState>, headers: HeaderMap) -> Respon
     let snapshot = collect_health(&state).await;
     let base_url = base_url_from_headers(&headers);
     let atlas_spec = atlas_openapi(&state).await;
+    let evidence_spec = crate::openapi::evidence(base_url.as_deref());
+    let required_roles = state
+        .config
+        .credentials
+        .as_ref()
+        .map(|credentials| credentials.required_roles.clone())
+        .unwrap_or_default();
+    let required_role = required_roles.first().cloned().unwrap_or_default();
     Json(json!({
-        "checked_at_ms": now_ms(),
+        "enabled": true,
+        "listen_addr": state.config.server.listen_addr,
         "base_url": base_url,
+        "credentials_enabled": matches!(state.config.auth.mode, AuthMode::Cred),
         "auth_mode": auth_mode_name(state.config.auth.mode),
-        "required_role": state
-            .config
-            .credentials
-            .as_ref()
-            .map(|credentials| credentials.required_roles.clone())
-            .unwrap_or_default(),
+        "required_role": required_role,
+        "required_roles": required_roles,
+        "checked_at_ms": now_ms(),
         "version": env!("CARGO_PKG_VERSION"),
         "stack_version": stack_version(),
         "interfaces": snapshot.interfaces,
         "sources": snapshot.sources,
+        // `openapi` 是本服务自己那张清单（页面只用它就够）；`specs` 额外带上游 atlas。
+        "openapi": evidence_spec.clone(),
         "specs": {
-            "evidence": crate::openapi::evidence(base_url.as_deref()),
+            "evidence": evidence_spec,
             "atlas": atlas_spec,
         },
     }))
@@ -468,7 +495,7 @@ async fn api_self_check(
 
     let missing = "00000000-0000-4000-8000-000000000000";
     let missing_path = format!("/api/evidence/{missing}");
-    let (health, capabilities, spec, negative) = tokio::join!(
+    let (health, capabilities, spec, negative, baseline) = tokio::join!(
         run_self_check(
             &state,
             &base,
@@ -505,13 +532,32 @@ async fn api_self_check(
             &missing_path,
             404,
         ),
+        // 无令牌基线：不拦 401 就是鉴权闸没在工作（或路由没挂）。
+        run_self_check_anonymous(
+            &state,
+            &base,
+            "no_token",
+            "无令牌基线（鉴权闸）",
+            "/api/evidence/capabilities",
+            401,
+        ),
     );
 
+    let required_roles = state
+        .config
+        .credentials
+        .as_ref()
+        .map(|credentials| credentials.required_roles.clone())
+        .unwrap_or_default();
+    let required_role = required_roles.first().cloned().unwrap_or_default();
     Json(json!({
         "checked_at_ms": now_ms(),
         "listen_addr": state.config.server.listen_addr,
+        "base_url": base_url_from_headers(&headers),
         "auth_mode": auth_mode_name(state.config.auth.mode),
-        "results": [health, capabilities, spec, negative],
+        "required_role": required_role,
+        "required_roles": required_roles,
+        "results": [health, capabilities, spec, negative, baseline],
     }))
     .into_response()
 }
@@ -625,11 +671,36 @@ fn loopback_base(addr: &str) -> Option<String> {
     None
 }
 
-/// 一条自检：固定方法 / 路径 / 期望码。令牌只进请求头，不进返回值。
+/// 一条带身份的自检：固定方法 / 路径 / 期望码。令牌只进请求头，不进返回值。
 async fn run_self_check(
     state: &AppState,
     base: &str,
     auth: &SelfCheckAuth,
+    id: &str,
+    label: &str,
+    path: &str,
+    expect: u16,
+) -> serde_json::Value {
+    send_self_check(state, base, Some(auth), id, label, path, expect).await
+}
+
+/// 无令牌基线：不带任何身份打一条受保护路由，预期 401。
+/// 它证明「路由已挂 + 鉴权闸在工作」，不证明令牌能用。
+async fn run_self_check_anonymous(
+    state: &AppState,
+    base: &str,
+    id: &str,
+    label: &str,
+    path: &str,
+    expect: u16,
+) -> serde_json::Value {
+    send_self_check(state, base, None, id, label, path, expect).await
+}
+
+async fn send_self_check(
+    state: &AppState,
+    base: &str,
+    auth: Option<&SelfCheckAuth>,
     id: &str,
     label: &str,
     path: &str,
@@ -641,15 +712,29 @@ async fn run_self_check(
         .http
         .get(&url)
         .timeout(std::time::Duration::from_millis(2500));
-    request = match auth {
-        SelfCheckAuth::Bearer(token) => request.bearer_auth(token),
-        SelfCheckAuth::Header(name, value) => request.header(name.as_str(), value.as_str()),
-    };
+    if let Some(auth) = auth {
+        request = match auth {
+            SelfCheckAuth::Bearer(token) => request.bearer_auth(token),
+            SelfCheckAuth::Header(name, value) => request.header(name.as_str(), value.as_str()),
+        };
+    }
     match request.send().await {
         Ok(response) => {
             let status = response.status().as_u16();
             let latency_ms = started.elapsed().as_millis() as u64;
             let ok = status == expect;
+            // 成功不回传体（清单可能很大）；失败只取前 4 KB，让页面能显示错误码。
+            let (body, body_truncated) = if ok {
+                (serde_json::Value::Null, false)
+            } else {
+                let raw = response.text().await.unwrap_or_default();
+                let (text, cut) = truncate_bytes(&raw, 4096);
+                (
+                    serde_json::from_str::<serde_json::Value>(&text)
+                        .unwrap_or(serde_json::Value::String(text)),
+                    cut,
+                )
+            };
             json!({
                 "id": id,
                 "label": label,
@@ -664,6 +749,8 @@ async fn run_self_check(
                 } else {
                     format!("GET {path} → {status}（预期 {expect}）")
                 },
+                "body": body,
+                "body_truncated": body_truncated,
             })
         }
         Err(err) => {
@@ -678,6 +765,8 @@ async fn run_self_check(
                 "ok": false,
                 "latency_ms": latency_ms,
                 "detail": format!("GET {path} 失败：{}", truncate(&err.to_string())),
+                "body": serde_json::Value::Null,
+                "body_truncated": false,
             })
         }
     }
@@ -1526,6 +1615,72 @@ async fn proxy_atlas_pin_secure_access_unit(
     .await
 }
 
+async fn proxy_atlas_create_secure_access_system(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::POST,
+        "secure-access-systems",
+        query.as_deref(),
+        body,
+    )
+    .await
+}
+
+async fn proxy_atlas_update_secure_access_system(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(system_id): Path<String>,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    if !is_uuid_like(&system_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid secure access system id",
+        );
+    }
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::PATCH,
+        &format!("secure-access-systems/{system_id}"),
+        query.as_deref(),
+        body,
+    )
+    .await
+}
+
+async fn proxy_atlas_retire_secure_access_system(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(system_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if !is_uuid_like(&system_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid secure access system id",
+        );
+    }
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::POST,
+        &format!("secure-access-systems/{system_id}/retire"),
+        query.as_deref(),
+        Bytes::new(),
+    )
+    .await
+}
+
 async fn proxy_atlas_upsert_secure_access_member(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2224,6 +2379,18 @@ fn truncate(text: &str) -> String {
     out
 }
 
+/// 按 UTF-8 边界截断到 `limit` 字节（自检回传体上限 4 KB）。返回 (文本, 是否截断)。
+fn truncate_bytes(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text.to_string(), false);
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
 /// 接口探活结果 → 数据源就绪度（只取状态与详情，丢掉延迟这类接口级字段）。
 fn source_from(probe: &serde_json::Value) -> serde_json::Value {
     match probe.get("detail") {
@@ -2307,6 +2474,7 @@ mod stack_version_tests {
 mod api_status_tests {
     use super::{
         SELF_CHECK_TOKEN_MAX_CHARS, base_url_from_headers, loopback_base, token_is_plausible,
+        truncate_bytes,
     };
     use axum::http::{HeaderMap, HeaderValue};
 
@@ -2358,5 +2526,17 @@ mod api_status_tests {
             Some("http://127.0.0.1:8080")
         );
         assert_eq!(loopback_base(""), None);
+    }
+
+    #[test]
+    fn self_check_body_truncation_stays_on_utf8_boundaries() {
+        // 短正文原样返回。
+        assert_eq!(truncate_bytes("ok", 8), ("ok".to_string(), false));
+        // 「中」占 3 字节；上限 4 不能把它劈开。
+        let (text, cut) = truncate_bytes("中中", 4);
+        assert_eq!(text, "中");
+        assert!(cut);
+        // 刚好等于上限不算截断。
+        assert_eq!(truncate_bytes("abcd", 4), ("abcd".to_string(), false));
     }
 }

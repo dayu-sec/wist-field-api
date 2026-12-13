@@ -53,10 +53,15 @@ fn config(base_url: String, mode: AuthMode) -> Config {
 
 fn state(config: Config) -> AppState {
     let evidence = EvidenceClient::new(&config.evidence).expect("evidence client");
+    // 与生产一致：探活 / 自检打回环，不能吃 `HTTP_PROXY`。
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
     AppState {
         config: Arc::new(config),
         evidence: Arc::new(evidence),
-        http: reqwest::Client::new(),
+        http,
         credentials: None,
     }
 }
@@ -276,6 +281,7 @@ async fn spawn_stub_full(healthz_body: Value, vm_labels: Vec<String>) -> String 
             "/api/secure-access-units/import-from-business-unit",
             axum::routing::post(stub_echo),
         )
+        .route("/api/secure-access-units/export", get(stub_echo))
         .route(
             "/api/secure-access-units/{unit_id}",
             get(stub_echo).patch(stub_echo),
@@ -291,6 +297,18 @@ async fn spawn_stub_full(healthz_body: Value, vm_labels: Vec<String>) -> String 
         .route(
             "/api/secure-access-units/{unit_id}/effective-ips",
             get(stub_echo),
+        )
+        .route(
+            "/api/secure-access-systems",
+            get(|| async { axum::Json(json!({ "status": "ok", "systems": [] })) }).post(stub_echo),
+        )
+        .route(
+            "/api/secure-access-systems/{system_id}",
+            get(stub_echo).patch(stub_echo),
+        )
+        .route(
+            "/api/secure-access-systems/{system_id}/retire",
+            axum::routing::post(stub_echo),
         )
         .route(
             "/api/secure-access-members",
@@ -1078,6 +1096,8 @@ async fn business_unit_reads_are_not_shadowed_by_their_write_routes() {
         "/api/atlas/business-units",
         "/api/atlas/business-memberships",
         "/api/atlas/secure-access-units",
+        "/api/atlas/secure-access-units/export",
+        "/api/atlas/secure-access-systems",
         "/api/atlas/secure-access-units/11111111-1111-4111-8111-111111111111/effective-ips",
         "/api/atlas/secure-access-members",
     ] {
@@ -2300,6 +2320,44 @@ async fn secure_access_writes_forward_actor_tenant_and_no_store() {
         "/api/secure-access-units/import-from-business-unit"
     );
 
+    // 安全访问系统：建 / 改 / 退。
+    let (status, _, body) = write_call(
+        &app,
+        "POST",
+        "/api/atlas/secure-access-systems",
+        Some(r#"{"name":"订单系统"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["uri"], "/api/secure-access-systems");
+
+    let system_id = "22222222-2222-4222-8222-222222222222";
+    let (status, _, body) = write_call(
+        &app,
+        "PATCH",
+        &format!("/api/atlas/secure-access-systems/{system_id}"),
+        Some(r#"{"name":"改名"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["uri"],
+        format!("/api/secure-access-systems/{system_id}")
+    );
+
+    let (status, _, body) = write_call(
+        &app,
+        "POST",
+        &format!("/api/atlas/secure-access-systems/{system_id}/retire"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["uri"],
+        format!("/api/secure-access-systems/{system_id}/retire")
+    );
+
     // PATCH / retire：动态段透传
     let (status, _, body) = write_call(
         &app,
@@ -2476,4 +2534,156 @@ async fn business_unit_writes_pass_with_a_token_that_carries_the_role() {
     assert_eq!(body["data"]["query"], "tenant=t-001");
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 文档 §4.2：管理面只打一个 `/api/api-status`，信封里同时有探活、spec、对外地址与身份要求。
+#[tokio::test]
+async fn api_status_matches_the_console_envelope() {
+    let base = spawn_stub().await;
+    let app = api::router(state(config(base, AuthMode::Ingress)));
+    let request = Request::builder()
+        .uri("/api/api-status")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for key in [
+        "enabled",
+        "listen_addr",
+        "base_url",
+        "credentials_enabled",
+        "required_role",
+        "checked_at_ms",
+        "interfaces",
+        "openapi",
+    ] {
+        assert!(
+            body.get(key).is_some(),
+            "envelope is missing `{key}`: {body}"
+        );
+    }
+    assert_eq!(body["enabled"], true);
+    // ingress 模式下没有凭据服务：页面据此隐藏 token 输入。
+    assert_eq!(body["credentials_enabled"], false);
+    assert_eq!(body["openapi"]["openapi"], "3.1.0");
+    assert!(body["openapi"]["paths"].is_object(), "{body}");
+}
+
+/// 文档 §6.3：自检必须包含「无令牌基线」，否则分不清「令牌坏了」和「鉴权闸没工作」。
+#[tokio::test]
+async fn self_check_reports_a_no_token_baseline() {
+    let base = spawn_stub().await;
+    let app = api::router(state(config(base, AuthMode::Ingress)));
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/api-self-check")
+        .header("x-console-operator", "zhangsan")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let results = body["results"].as_array().expect("results array");
+    let baseline = results
+        .iter()
+        .find(|item| item["id"] == "no_token")
+        .expect("no_token baseline");
+    assert_eq!(baseline["expect"], 401);
+    assert!(body.get("base_url").is_some(), "{body}");
+    assert!(body.get("required_role").is_some(), "{body}");
+}
+
+/// 文档 §10.6：自检只收 `{ "token": "…" }`，形状不对一律 400，不猜也不透传。
+#[tokio::test]
+async fn self_check_rejects_malformed_bodies() {
+    let base = spawn_stub().await;
+    let app = api::router(state(config(base, AuthMode::Ingress)));
+    for body in [
+        "not json",
+        r#"{"token": 42}"#,
+        r#"{"tokn": "wcr_typo"}"#,
+        r#"{"token": "has space"}"#,
+        r#"{"token": "wcr_x", "url": "http://evil"}"#,
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/api-self-check")
+            .header("x-console-operator", "zhangsan")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let (status, payload) = call(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {payload}");
+        assert_eq!(
+            payload["error"]["code"], "field_self_check_invalid_request",
+            "{body} -> {payload}"
+        );
+    }
+}
+
+/// 空 body / 空串 / 纯空白都等于「用当前身份」，不是错误（文档 §6.3）。
+#[tokio::test]
+async fn self_check_accepts_empty_identity_as_caller() {
+    let base = spawn_stub().await;
+    let app = api::router(state(config(base, AuthMode::Ingress)));
+    for body in ["", "{}", r#"{"token": ""}"#, r#"{"token": "   "}"#] {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/api-self-check")
+            .header("x-console-operator", "zhangsan")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let (status, payload) = call(&app, request).await;
+        assert_eq!(status, StatusCode::OK, "{body} -> {payload}");
+        assert!(
+            payload["results"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty()),
+            "{body} -> {payload}"
+        );
+    }
+}
+
+/// 回环自检必须带上**调用方身份**：否则 `/api/health` 会被自己的鉴权闸拦成 401。
+#[tokio::test]
+async fn self_check_loopback_forwards_the_caller_identity() {
+    let upstream = spawn_stub().await;
+    let mut cfg = config(upstream, AuthMode::Ingress);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("loopback addr");
+    cfg.server.listen_addr = addr.to_string();
+    let app = api::router(state(cfg));
+    let server = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, server).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/api-self-check")
+        .header("x-console-operator", "zhangsan")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let results = body["results"].as_array().expect("results array");
+    let health = results
+        .iter()
+        .find(|item| item["id"] == "health")
+        .expect("health check");
+    assert_eq!(
+        health["http_status"], 200,
+        "caller identity was not forwarded on loopback: {health}"
+    );
+    let baseline = results
+        .iter()
+        .find(|item| item["id"] == "no_token")
+        .expect("no_token baseline");
+    assert_eq!(baseline["http_status"], 401, "{baseline}");
 }

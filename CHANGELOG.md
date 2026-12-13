@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 0.9.0 · 2026-12-14
+
+- **`/api/api-status` 对齐接口展示契约**：补齐 `enabled` / `listen_addr` /
+  `credentials_enabled` / `openapi`（本服务自己那张清单）；`required_role` 改为单值，
+  另给 `required_roles` 数组。
+- **`/api/api-self-check` 增加无令牌基线**（`no_token`，期望 401）：能区分「令牌没用」
+  与「鉴权闸没工作」；返回补 `base_url` / `required_role`。
+- 自检失败返回体按 **4 KB** 截断（按 UTF-8 边界），并标 `body_truncated`；
+  成功仍不回传响应体。
+- 新增**安全访问系统** CRUD 代理：`/api/atlas/secure-access-systems` 及 `{id}`、`/retire`。
+- 探活 / 自检 / 上游 client 关闭系统代理（`no_proxy()`）：`HTTP_PROXY` 不能把回环
+  或内网请求发出去。
+
 ## 0.8.9 · 2026-12-13
 
 - **安全访问单元**：新增 9 条显式写代理（建 / 改 / 退役单元、确认快照、从业务单元导入、

@@ -39,8 +39,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let evidence = EvidenceClient::new(&config.evidence)?;
+    // 探活 / 自检都是**回环与内网**调用：不能让 `HTTP_PROXY` 把它们发出去
+    // （文档 §6.1：必须 `no_proxy()`，否则代理会替我们“验证”一个不相干的端点）。
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(config.evidence.timeout_secs))
+        .no_proxy()
         .build()?;
 
     log::info!(

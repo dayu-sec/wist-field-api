@@ -28,8 +28,10 @@ pub struct UpstreamResponse {
 
 impl EvidenceClient {
     pub fn new(config: &EvidenceConfig) -> anyhow::Result<Self> {
+        // 证据服务是内网地址：不吃 `HTTP_PROXY`（文档 §6.1 回环/内网探活规则）。
         let http = Client::builder()
             .timeout(Duration::from_secs(config.timeout_secs))
+            .no_proxy()
             .build()?;
         Ok(Self {
             http,
