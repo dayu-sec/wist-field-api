@@ -21,6 +21,20 @@ GET  /api/health
      → { status, sources: { evidence|atlas|metrics|devices: { status, detail? } },
          interfaces: [{ id, label, covers, url?, status, detail?, latency_ms?, checked_at_ms? }] }
 
+GET  /api/api-status
+     → { checked_at_ms, base_url, auth_mode, required_role, version, stack_version,
+         interfaces, sources, specs: { evidence, atlas } }
+       单快照：探活 + 两套 OpenAPI + 对外地址。页面「接口可用性」优先用它；
+       老 BFF 没有这个端点时前端退回 /api/health + 两个独立 spec。
+
+POST /api/api-self-check
+     体（可选）：{ token } 或留空
+     → { checked_at_ms, listen_addr, auth_mode,
+         results: [{ id, label, method, path, expect, http_status, ok, latency_ms, detail }] }
+       用 `token` 在本机回环真调几条固定接口（健康/探活、证据能力、接口清单、
+       一条不存在证据的鉴权基线）；留空 = 用当前调用方的令牌 / 入口注入的操作员身份。
+       调用方给不了 URL / 方法；令牌只进请求头，不进日志、不回显。
+
 GET  /api/evidence?cmd_id=&kind=&subject_id=&since=&limit=&cursor=
      → 透传证据服务的 { artifacts, next_cursor }
        `cmd_id` 是主筛选位：发起调查时拿到的命令 id，只看这次调查的产物。
@@ -34,6 +48,7 @@ GET  /api/evidence/capabilities
 GET  /api/evidence/openapi.json
      → OpenAPI 3.1：浏览器能调的证据读接口（列表 / 详情 / 能力自述 / 正文代理读 / 预签名）。
        证据服务的 `/internal/*` 不进 spec —— 浏览器到不了，身份由 BFF 从配置里带。
+       `servers` 用反代头的对外地址（`X-Forwarded-Proto` + `Host`）；错误码在 schema 里是 enum。
        「接口可用性」页拿它渲染接口列表（与 atlas 的 `/api/openapi.json` 同一个用法）。
 
 GET  /api/evidence/{cmd_id}
@@ -62,8 +77,14 @@ GET  /api/metrics/agents/{agent_id}/history?window_seconds=&step_seconds=
 ```
 
 `sources` 是「这个域接没接上」；`interfaces` 是「这条接口此刻通不通」——逐条探活
-（`evidence_read` / `evidence_write` / `atlas`），带延迟、检查时间与 `covers`（这次到底验到了哪一层）。
-三个探活并发发，一个上游挂掉不会拖长另外两个；没配地址的接口返回 `not_configured`，并说明缺哪个配置项。
+（`evidence_read` / `flows_read` / `evidence_write` / `atlas` / `metrics` / `credentials`），带延迟、
+检查时间与 `covers`（这次到底验到了哪一层）。探活并发发——一个上游挂掉不会拖长其它几个；
+没配地址的接口返回 `not_configured`，并说明缺哪个配置项。
+
+`/api/api-status` 是同一个快照的单入口：它把探活、两套 OpenAPI 与对外地址放在一起，
+页面优先用它加载整页；`/api/api-self-check` 是主动验证——用请求体里的令牌（或当前调用方
+的令牌）在本机回环调固定几条接口，证明「鉴权 + 路由 + 上游」这一整条是通的，
+不改变任何业务数据。控制台页面因此可以直接“填一把令牌，点一下验证”。
 
 ## 三条纪律
 

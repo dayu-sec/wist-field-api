@@ -38,9 +38,13 @@ fn id_parameter() -> Value {
 }
 
 /// 证据读接口的完整 spec。
-pub fn evidence() -> Value {
+///
+/// `base_url` 是浏览器 / 第三方实际访问的源（由反代头推导）；没给时用相对地址 `/`，
+/// 让文档在本地直跑、反向代理、多域名部署下都能用。
+pub fn evidence(base_url: Option<&str>) -> Value {
     json!({
         "openapi": "3.1.0",
+        "servers": [{ "url": base_url.unwrap_or("/") }],
         "info": {
             "title": "数据场 · 证据读取 API",
             "version": env!("CARGO_PKG_VERSION"),
@@ -67,7 +71,25 @@ pub fn evidence() -> Value {
                             "type": "object",
                             "required": ["code", "message"],
                             "properties": {
-                                "code": { "type": "string", "description": "稳定错误码，页面按它分支。" },
+                                "code": {
+                                    "type": "string",
+                                    "description": "稳定错误码，页面按它分支。",
+                                    "enum": [
+                                        "field_credential_missing",
+                                        "field_credential_invalid",
+                                        "field_role_required",
+                                        "field_tenant_scope_required",
+                                        "field_credential_store_unavailable",
+                                        "tenant_required",
+                                        "tenant_not_allowed",
+                                        "credential_tenant_scope_empty",
+                                        "evidence_not_found",
+                                        "evidence_presign_unsupported",
+                                        "flow_query_invalid",
+                                        "field_upstream_failed",
+                                        "peer_not_initialized"
+                                    ]
+                                },
                                 "message": { "type": "string", "description": "一句人话；上游细节只进服务日志。" }
                             }
                         }
@@ -366,4 +388,37 @@ pub fn evidence() -> Value {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_uses_the_request_base_url() {
+        let document = evidence(Some("https://field.example.com"));
+        assert_eq!(document["servers"][0]["url"], "https://field.example.com");
+        let document = evidence(None);
+        assert_eq!(document["servers"][0]["url"], "/");
+    }
+
+    #[test]
+    fn error_codes_are_enumerated() {
+        let document = evidence(None);
+        let codes = document["components"]["schemas"]["Error"]["properties"]["error"]["properties"]
+            ["code"]["enum"]
+            .as_array()
+            .expect("enum");
+        for expected in [
+            "field_credential_missing",
+            "evidence_not_found",
+            "flow_query_invalid",
+            "field_upstream_failed",
+        ] {
+            assert!(
+                codes.iter().any(|code| code == expected),
+                "missing {expected}: {codes:?}"
+            );
+        }
+    }
 }

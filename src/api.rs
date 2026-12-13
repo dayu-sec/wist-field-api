@@ -42,6 +42,10 @@ pub fn router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/health", get(health))
+        // 单快照：探活 + 两套 spec + 对外地址，页面只打这一个就能渲染整页。
+        .route("/api/api-status", get(api_status))
+        // 主动自检：用当前调用方令牌在本机回环真调几条固定接口。
+        .route("/api/api-self-check", post(api_self_check))
         .route("/api/evidence", get(list_evidence))
         // 能力自述：页面据此选「打开正文」的通路（签名 URL / BFF 代理读）。
         // 静态段优先于下面的 `/api/evidence/{cmd_id}`，不会把 id 吃掉。
@@ -92,6 +96,44 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/atlas/business-memberships/{membership_id}",
             delete(proxy_atlas_close_business_membership),
+        )
+        // 安全访问单元写面：与业务单元同一套纪律（显式路径、X-Actor 注入）。
+        // `import-from-business-unit` 是静态段，必须声明在 `{unit_id}` 之前。
+        .route(
+            "/api/atlas/secure-access-units",
+            get(proxy_atlas_literal).post(proxy_atlas_create_secure_access_unit),
+        )
+        .route(
+            "/api/atlas/secure-access-units/import-from-business-unit",
+            post(proxy_atlas_import_secure_access_unit),
+        )
+        .route(
+            "/api/atlas/secure-access-units/{unit_id}",
+            get(proxy_atlas_literal).patch(proxy_atlas_update_secure_access_unit),
+        )
+        .route(
+            "/api/atlas/secure-access-units/{unit_id}/retire",
+            post(proxy_atlas_retire_secure_access_unit),
+        )
+        .route(
+            "/api/atlas/secure-access-units/{unit_id}/pin",
+            post(proxy_atlas_pin_secure_access_unit),
+        )
+        .route(
+            "/api/atlas/secure-access-units/{unit_id}/effective-ips",
+            get(proxy_atlas_literal),
+        )
+        .route(
+            "/api/atlas/secure-access-members",
+            get(proxy_atlas_literal).put(proxy_atlas_upsert_secure_access_member),
+        )
+        .route(
+            "/api/atlas/secure-access-members/{member_id}",
+            delete(proxy_atlas_close_secure_access_member),
+        )
+        .route(
+            "/api/atlas/secure-access-members/{member_id}/exclude",
+            post(proxy_atlas_exclude_secure_access_member),
         )
         // 主机流记录：只读查询，经证据读口的 `/internal/flows*`（写在数据面直投，不经 BFF）。
         // 静态段声明在前，与上方证据路由同一顺序约定。
@@ -243,7 +285,25 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(err) = require_operator(&state, &headers) {
         return err.into_response();
     }
+    let snapshot = collect_health(&state).await;
+    Json(Health {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+        stack_version: stack_version(),
+        customers: customer_manifest(&state),
+        interfaces: json!(snapshot.interfaces),
+        sources: snapshot.sources,
+    })
+    .into_response()
+}
 
+/// 一次探活快照：`/api/health` 与 `/api/api-status` 共用，避免两边各发一轮请求。
+struct HealthSnapshot {
+    interfaces: Vec<serde_json::Value>,
+    sources: serde_json::Value,
+}
+
+async fn collect_health(state: &AppState) -> HealthSnapshot {
     let write_url = state.config.integration.sink_health_url.clone();
     let atlas_url = state
         .config
@@ -258,8 +318,8 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
 
     // 并发探活：一个上游挂掉不该把另外两个的延迟一起拖长。
     let (read_iface, flows_iface, write_iface, atlas_iface, metrics_iface, credentials_iface) = tokio::join!(
-        probe_evidence_read(&state),
-        probe_flows(&state),
+        probe_evidence_read(state),
+        probe_flows(state),
         probe_opt(
             &state.http,
             "evidence_write",
@@ -284,7 +344,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
             metrics_url,
             "未配置 metrics.base_url",
         ),
-        async { credentials_interface(&state) },
+        async { credentials_interface(state) },
     );
 
     // `sources` 由同一次探活派生，不再重复发请求。
@@ -299,24 +359,328 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
         metrics_iface,
         credentials_iface,
     ];
+    let sources = json!({
+        "evidence": evidence,
+        "atlas": atlas,
+        "metrics": metrics,
+        "devices": {
+            "status": "not_configured",
+            "detail": "containment_capabilities 尚未上报",
+        },
+    });
+    HealthSnapshot {
+        interfaces,
+        sources,
+    }
+}
 
-    Json(Health {
-        status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
-        stack_version: stack_version(),
-        customers: customer_manifest(&state),
-        interfaces: json!(interfaces),
-        sources: json!({
-            "evidence": evidence,
-            "atlas": atlas,
-            "metrics": metrics,
-            "devices": {
-                "status": "not_configured",
-                "detail": "containment_capabilities 尚未上报",
-            },
-        }),
-    })
+/// `GET /api/api-status`：控制台「接口可用性」页的单快照。
+///
+/// 一次返回探活、两套 spec、对外地址与身份要求，页面不需要再分别拉 spec；
+/// `base_url` 从反代注入的 `X-Forwarded-Proto` + `Host` 推导，dev 下退化成 `http://<Host>`。
+async fn api_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(err) = require_operator(&state, &headers) {
+        return err.into_response();
+    }
+    let snapshot = collect_health(&state).await;
+    let base_url = base_url_from_headers(&headers);
+    let atlas_spec = atlas_openapi(&state).await;
+    Json(json!({
+        "checked_at_ms": now_ms(),
+        "base_url": base_url,
+        "auth_mode": auth_mode_name(state.config.auth.mode),
+        "required_role": state
+            .config
+            .credentials
+            .as_ref()
+            .map(|credentials| credentials.required_roles.clone())
+            .unwrap_or_default(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "stack_version": stack_version(),
+        "interfaces": snapshot.interfaces,
+        "sources": snapshot.sources,
+        "specs": {
+            "evidence": crate::openapi::evidence(base_url.as_deref()),
+            "atlas": atlas_spec,
+        },
+    }))
     .into_response()
+}
+
+/// `POST /api/api-self-check`：用当前调用方令牌在本机回环真调几条固定接口。
+///
+/// 调用方给不了 URL / 方法 —— 调哪几条写死，避免管理面变成通用代理；
+/// 令牌只进请求头，不进日志、不回显。
+async fn api_self_check(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = require_operator(&state, &headers) {
+        return err.into_response();
+    }
+    // body 可选：`{ "token": "wcr_…" }` 表示“用这把令牌验”；空 body = 用当前登录令牌。
+    let request = if body.is_empty() {
+        SelfCheckRequest { token: None }
+    } else {
+        match serde_json::from_slice::<SelfCheckRequest>(&body) {
+            Ok(request) => request,
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "field_self_check_invalid_request",
+                    "body must be `{ \"token\": \"wcr_…\" }` or empty",
+                );
+            }
+        }
+    };
+    let body_token = request
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    if let Some(token) = body_token
+        && !token_is_plausible(token)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "field_self_check_invalid_request",
+            "token must be a single non-empty credential string",
+        );
+    }
+    let Some(base) = loopback_base(&state.config.server.listen_addr) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "field_self_check_unavailable",
+            format!(
+                "cannot derive a loopback address from server.listen_addr = {:?}",
+                state.config.server.listen_addr
+            ),
+        );
+    };
+    let Some(auth) = SelfCheckAuth::from_request(&state, &headers, body_token) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "field_credential_missing",
+            "cannot forward the caller's identity to the loopback self-check",
+        );
+    };
+
+    let missing = "00000000-0000-4000-8000-000000000000";
+    let missing_path = format!("/api/evidence/{missing}");
+    let (health, capabilities, spec, negative) = tokio::join!(
+        run_self_check(
+            &state,
+            &base,
+            &auth,
+            "health",
+            "健康与探活",
+            "/api/health",
+            200
+        ),
+        run_self_check(
+            &state,
+            &base,
+            &auth,
+            "evidence_capabilities",
+            "证据能力自述",
+            "/api/evidence/capabilities",
+            200,
+        ),
+        run_self_check(
+            &state,
+            &base,
+            &auth,
+            "evidence_openapi",
+            "证据接口清单",
+            "/api/evidence/openapi.json",
+            200,
+        ),
+        run_self_check(
+            &state,
+            &base,
+            &auth,
+            "negative",
+            "不存在的证据（鉴权基线）",
+            &missing_path,
+            404,
+        ),
+    );
+
+    Json(json!({
+        "checked_at_ms": now_ms(),
+        "listen_addr": state.config.server.listen_addr,
+        "auth_mode": auth_mode_name(state.config.auth.mode),
+        "results": [health, capabilities, spec, negative],
+    }))
+    .into_response()
+}
+
+fn auth_mode_name(mode: AuthMode) -> &'static str {
+    match mode {
+        AuthMode::Cred => "cred",
+        AuthMode::Ingress => "ingress",
+    }
+}
+
+/// 从反代注入的头推导对外地址：`X-Forwarded-Proto` + `Host`。
+/// 没有代理头（本地直跑）时退化成 `http://<Host>`，与页面实际访问的源一致。
+fn base_url_from_headers(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| *value == "http" || *value == "https")
+        .unwrap_or("http");
+    Some(format!("{proto}://{host}"))
+}
+
+/// atlas 自己输出的 OpenAPI（经 BFF 带令牌拉）。
+/// 没配 atlas / 拉不到 / 不是成功响应都返回 `None`，由页面降级说明。
+async fn atlas_openapi(state: &AppState) -> Option<serde_json::Value> {
+    let atlas = state.config.atlas.as_ref()?;
+    let url = format!("{}/api/openapi.json", atlas.base_url.trim_end_matches('/'));
+    let mut request = state
+        .http
+        .get(url)
+        .timeout(std::time::Duration::from_secs(3));
+    if let Some(token) = atlas.auth_token.as_deref() {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json().await.ok()
+}
+
+/// 自检请求体：**只收令牌**，不接受 URL / 方法。
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelfCheckRequest {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+/// 令牌形状只防「随手把别的东西填进来」；对不对由回环调用回答。
+const SELF_CHECK_TOKEN_MAX_CHARS: usize = 200;
+
+fn token_is_plausible(token: &str) -> bool {
+    !token.is_empty()
+        && token.chars().count() <= SELF_CHECK_TOKEN_MAX_CHARS
+        && token.is_ascii()
+        && !token.chars().any(char::is_whitespace)
+}
+
+/// 自检要转发给回环请求的身份：
+/// - 请求体给了令牌：用它（可以验证另一张凭据）；
+/// - 没给：cred 模式用当前 Bearer，ingress 模式用当前操作员头。
+enum SelfCheckAuth {
+    Bearer(String),
+    Header(String, String),
+}
+
+impl SelfCheckAuth {
+    fn from_request(
+        state: &AppState,
+        headers: &HeaderMap,
+        body_token: Option<&str>,
+    ) -> Option<Self> {
+        if let Some(token) = body_token {
+            return Some(Self::Bearer(token.to_string()));
+        }
+        match state.config.auth.mode {
+            AuthMode::Cred => bearer_token(headers).map(|token| Self::Bearer(token.to_string())),
+            AuthMode::Ingress => {
+                let name = &state.config.auth.operator_header;
+                headers
+                    .get(name.as_str())
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| Self::Header(name.clone(), value.to_string()))
+            }
+        }
+    }
+}
+
+/// 自检的回环基地址：通配绑定改 127.0.0.1，具体地址原样用。
+fn loopback_base(addr: &str) -> Option<String> {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return None;
+    }
+    if let Some(port) = addr.strip_prefix("0.0.0.0:") {
+        return Some(format!("http://127.0.0.1:{port}"));
+    }
+    if let Some(port) = addr.strip_prefix("[::]:") {
+        return Some(format!("http://127.0.0.1:{port}"));
+    }
+    if addr.contains(':') {
+        return Some(format!("http://{addr}"));
+    }
+    None
+}
+
+/// 一条自检：固定方法 / 路径 / 期望码。令牌只进请求头，不进返回值。
+async fn run_self_check(
+    state: &AppState,
+    base: &str,
+    auth: &SelfCheckAuth,
+    id: &str,
+    label: &str,
+    path: &str,
+    expect: u16,
+) -> serde_json::Value {
+    let url = format!("{base}{path}");
+    let started = std::time::Instant::now();
+    let mut request = state
+        .http
+        .get(&url)
+        .timeout(std::time::Duration::from_millis(2500));
+    request = match auth {
+        SelfCheckAuth::Bearer(token) => request.bearer_auth(token),
+        SelfCheckAuth::Header(name, value) => request.header(name.as_str(), value.as_str()),
+    };
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let ok = status == expect;
+            json!({
+                "id": id,
+                "label": label,
+                "method": "GET",
+                "path": path,
+                "expect": expect,
+                "http_status": status,
+                "ok": ok,
+                "latency_ms": latency_ms,
+                "detail": if ok {
+                    format!("GET {path} → {status}（符合预期）")
+                } else {
+                    format!("GET {path} → {status}（预期 {expect}）")
+                },
+            })
+        }
+        Err(err) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            json!({
+                "id": id,
+                "label": label,
+                "method": "GET",
+                "path": path,
+                "expect": expect,
+                "http_status": serde_json::Value::Null,
+                "ok": false,
+                "latency_ms": latency_ms,
+                "detail": format!("GET {path} 失败：{}", truncate(&err.to_string())),
+            })
+        }
+    }
 }
 
 /// 客户清单（**只在有身份之后**才给：页面排障要看具体是哪些 id）。
@@ -518,7 +882,8 @@ async fn evidence_openapi(State(state): State<AppState>, headers: HeaderMap) -> 
     if let Err(err) = require_operator(&state, &headers) {
         return err.into_response();
     }
-    Json(crate::openapi::evidence()).into_response()
+    let base_url = base_url_from_headers(&headers);
+    Json(crate::openapi::evidence(base_url.as_deref())).into_response()
 }
 
 /// 从证据服务 `/healthz` 正文里取 `objects.kind`；形状不认识就当不知道（`None`）。
@@ -1048,6 +1413,178 @@ async fn proxy_atlas_close_business_membership(
         headers,
         reqwest::Method::DELETE,
         &format!("business-memberships/{membership_id}"),
+        query.as_deref(),
+        Bytes::new(),
+    )
+    .await
+}
+
+async fn proxy_atlas_create_secure_access_unit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::POST,
+        "secure-access-units",
+        query.as_deref(),
+        body,
+    )
+    .await
+}
+
+async fn proxy_atlas_import_secure_access_unit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::POST,
+        "secure-access-units/import-from-business-unit",
+        query.as_deref(),
+        body,
+    )
+    .await
+}
+
+async fn proxy_atlas_update_secure_access_unit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(unit_id): Path<String>,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    if !is_uuid_like(&unit_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid secure access unit id",
+        );
+    }
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::PATCH,
+        &format!("secure-access-units/{unit_id}"),
+        query.as_deref(),
+        body,
+    )
+    .await
+}
+
+async fn proxy_atlas_retire_secure_access_unit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(unit_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if !is_uuid_like(&unit_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid secure access unit id",
+        );
+    }
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::POST,
+        &format!("secure-access-units/{unit_id}/retire"),
+        query.as_deref(),
+        Bytes::new(),
+    )
+    .await
+}
+
+async fn proxy_atlas_pin_secure_access_unit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(unit_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if !is_uuid_like(&unit_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid secure access unit id",
+        );
+    }
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::POST,
+        &format!("secure-access-units/{unit_id}/pin"),
+        query.as_deref(),
+        Bytes::new(),
+    )
+    .await
+}
+
+async fn proxy_atlas_upsert_secure_access_member(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::PUT,
+        "secure-access-members",
+        query.as_deref(),
+        body,
+    )
+    .await
+}
+
+async fn proxy_atlas_close_secure_access_member(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(member_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if !is_uuid_like(&member_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid secure access member id",
+        );
+    }
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::DELETE,
+        &format!("secure-access-members/{member_id}"),
+        query.as_deref(),
+        Bytes::new(),
+    )
+    .await
+}
+
+async fn proxy_atlas_exclude_secure_access_member(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(member_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if !is_uuid_like(&member_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "atlas_path_invalid",
+            "invalid secure access member id",
+        );
+    }
+    forward_atlas_write(
+        state,
+        headers,
+        reqwest::Method::POST,
+        &format!("secure-access-members/{member_id}/exclude"),
         query.as_deref(),
         Bytes::new(),
     )
@@ -1763,5 +2300,63 @@ mod stack_version_tests {
     fn missing_everywhere_is_none() {
         assert_eq!(resolve_stack_version(None, None), None);
         assert_eq!(resolve_stack_version(Some("  "), Some("\n")), None);
+    }
+}
+
+#[cfg(test)]
+mod api_status_tests {
+    use super::{
+        SELF_CHECK_TOKEN_MAX_CHARS, base_url_from_headers, loopback_base, token_is_plausible,
+    };
+    use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn base_url_uses_forwarded_proto_and_host() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("field.example.com"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(
+            base_url_from_headers(&headers).as_deref(),
+            Some("https://field.example.com")
+        );
+    }
+
+    #[test]
+    fn base_url_falls_back_to_http_without_forwarded_proto() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("127.0.0.1:8080"));
+        assert_eq!(
+            base_url_from_headers(&headers).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(base_url_from_headers(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn self_check_token_shape_guard() {
+        assert!(token_is_plausible("wcr_abc123"));
+        assert!(!token_is_plausible(""));
+        assert!(!token_is_plausible("wcr_a b"));
+        assert!(!token_is_plausible("令牌"));
+        assert!(!token_is_plausible(
+            &"x".repeat(SELF_CHECK_TOKEN_MAX_CHARS + 1)
+        ));
+    }
+
+    #[test]
+    fn loopback_base_maps_wildcard_bindings() {
+        assert_eq!(
+            loopback_base("0.0.0.0:8080").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            loopback_base("[::]:8080").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            loopback_base("127.0.0.1:8080").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(loopback_base(""), None);
     }
 }

@@ -266,6 +266,44 @@ async fn spawn_stub_full(healthz_body: Value, vm_labels: Vec<String>) -> String 
             "/api/business-memberships/{membership_id}",
             axum::routing::delete(stub_echo),
         )
+        // 安全访问单元读/写接口：同名静态路径同时挂 GET 与写方法，
+        // 验证 BFF 的显式写路由没遮掉读代理。
+        .route(
+            "/api/secure-access-units",
+            get(|| async { axum::Json(json!({ "status": "ok", "units": [] })) }).post(stub_echo),
+        )
+        .route(
+            "/api/secure-access-units/import-from-business-unit",
+            axum::routing::post(stub_echo),
+        )
+        .route(
+            "/api/secure-access-units/{unit_id}",
+            get(stub_echo).patch(stub_echo),
+        )
+        .route(
+            "/api/secure-access-units/{unit_id}/retire",
+            axum::routing::post(stub_echo),
+        )
+        .route(
+            "/api/secure-access-units/{unit_id}/pin",
+            axum::routing::post(stub_echo),
+        )
+        .route(
+            "/api/secure-access-units/{unit_id}/effective-ips",
+            get(stub_echo),
+        )
+        .route(
+            "/api/secure-access-members",
+            get(|| async { axum::Json(json!({ "status": "ok", "members": [] })) }).put(stub_echo),
+        )
+        .route(
+            "/api/secure-access-members/{member_id}",
+            axum::routing::delete(stub_echo),
+        )
+        .route(
+            "/api/secure-access-members/{member_id}/exclude",
+            axum::routing::post(stub_echo),
+        )
         .route("/internal/evidence", get(stub_list))
         .route("/internal/flows", get(stub_flows))
         .route("/internal/flows/peers", get(stub_flows))
@@ -1039,6 +1077,9 @@ async fn business_unit_reads_are_not_shadowed_by_their_write_routes() {
     for uri in [
         "/api/atlas/business-units",
         "/api/atlas/business-memberships",
+        "/api/atlas/secure-access-units",
+        "/api/atlas/secure-access-units/11111111-1111-4111-8111-111111111111/effective-ips",
+        "/api/atlas/secure-access-members",
     ] {
         let (status, body) = call(
             &app,
@@ -2169,6 +2210,189 @@ async fn business_unit_writes_forward_actor_tenant_and_no_store() {
         &app,
         "POST",
         "/api/atlas/business-units?tenant=t-999",
+        Some(r#"{"name":"越权"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "tenant_not_allowed");
+}
+
+#[tokio::test]
+async fn secure_access_writes_forward_actor_tenant_and_no_store() {
+    let base = spawn_stub().await;
+    let mut cfg = config(base.clone(), AuthMode::Ingress);
+    cfg.atlas = Some(AtlasConfig {
+        write_roles: Vec::new(),
+        base_url: base,
+        auth_token: None,
+        sink_url: None,
+    });
+    let app = api::router(state(cfg));
+
+    let unit_id = "11111111-1111-4111-8111-111111111111";
+    let member_id = "22222222-2222-4222-8222-222222222222";
+
+    async fn write_call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-console-operator", "zhangsan");
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(
+                body.map(|body| Body::from(body.to_string()))
+                    .unwrap_or_else(Body::empty),
+            )
+            .unwrap();
+        let response = app.clone().oneshot(request).await.expect("oneshot");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    // 建单元：静态路径必须精确映射到 atlas 的 `/api/secure-access-units`。
+    let (status, headers, body) = write_call(
+        &app,
+        "POST",
+        "/api/atlas/secure-access-units",
+        Some(r#"{"name":"生产访问"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        headers
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(body["data"]["uri"], "/api/secure-access-units");
+    assert_eq!(body["data"]["query"], "tenant=t-001");
+    assert_eq!(body["data"]["actor"], "zhangsan");
+
+    // `import-from-business-unit` 是静态段，不能被 `{unit_id}` 吃掉。
+    let (status, _, body) = write_call(
+        &app,
+        "POST",
+        "/api/atlas/secure-access-units/import-from-business-unit",
+        Some(r#"{"unitId":"x"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["uri"],
+        "/api/secure-access-units/import-from-business-unit"
+    );
+
+    // PATCH / retire：动态段透传
+    let (status, _, body) = write_call(
+        &app,
+        "PATCH",
+        &format!("/api/atlas/secure-access-units/{unit_id}"),
+        Some(r#"{"name":"改名"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["uri"],
+        format!("/api/secure-access-units/{unit_id}")
+    );
+
+    let (status, _, body) = write_call(
+        &app,
+        "POST",
+        &format!("/api/atlas/secure-access-units/{unit_id}/retire"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["uri"],
+        format!("/api/secure-access-units/{unit_id}/retire")
+    );
+
+    let (status, _, body) = write_call(
+        &app,
+        "POST",
+        &format!("/api/atlas/secure-access-units/{unit_id}/pin"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["uri"],
+        format!("/api/secure-access-units/{unit_id}/pin")
+    );
+
+    // 成员：PUT / DELETE / exclude
+    let (status, _, body) = write_call(
+        &app,
+        "PUT",
+        "/api/atlas/secure-access-members",
+        Some(r#"{"unitId":"x"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["uri"], "/api/secure-access-members");
+
+    let (status, _, body) = write_call(
+        &app,
+        "DELETE",
+        &format!("/api/atlas/secure-access-members/{member_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["uri"],
+        format!("/api/secure-access-members/{member_id}")
+    );
+
+    let (status, _, body) = write_call(
+        &app,
+        "POST",
+        &format!("/api/atlas/secure-access-members/{member_id}/exclude"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["uri"],
+        format!("/api/secure-access-members/{member_id}/exclude")
+    );
+
+    // 路径参数不是 UUID：在 BFF 就地拒绝，不打扰 atlas。
+    let (status, _, body) = write_call(
+        &app,
+        "PATCH",
+        "/api/atlas/secure-access-units/not-a-uuid",
+        Some(r#"{"name":"x"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "atlas_path_invalid");
+
+    // 不在本部署客户集合里的 tenant：写请求也必须拒绝，不能透传给 atlas。
+    let (status, _, body) = write_call(
+        &app,
+        "POST",
+        "/api/atlas/secure-access-units?tenant=t-999",
         Some(r#"{"name":"越权"}"#),
     )
     .await;
