@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.8.8 · 2026-12-13
+
+- **页面能建 / 改业务单元了**：BFF 新增四个写代理 —— 创建单元、编辑单元、退役单元、
+  增删归属。之前 `/api/atlas/*` 只放行 GET，点「创建」直接报 `Method Not Allowed (405)`，
+  业务单元只能在库上手工建。
+- 写操作可按角色收紧（`atlas.write_roles`）；不配 = 不做额外角色校验，与旧部署一致。
+
 ## 0.8.7 · 2026-12-11
 
 - OpenAPI 文档补上 `plane`（`/api/flows` 支持 `internet|full|all`，`/api/flows/peers` 只支持
