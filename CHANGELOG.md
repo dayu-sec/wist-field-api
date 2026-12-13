@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.8.9 · 2026-12-13
+
+- **安全访问单元**：新增 9 条显式写代理（建 / 改 / 退役单元、确认快照、从业务单元导入、
+  成员 upsert / 关闭 / 剔除）与 `effective-ips` 读代理；浏览器经 BFF 管理安全访问单元，
+  `X-Actor` 与客户仍由 BFF 注入。
+- 新增 `GET /api/api-status`：探活 + 两套 OpenAPI + 对外地址的单快照；页面「接口可用性」优先用它加载整页。
+- 新增 `POST /api/api-self-check`：请求体可选 `{ "token": "wcr_…" }`，
+  用该令牌在本机回环真调固定几条接口；令牌只进请求头，不进日志、不回显，不写业务数据。
+- `/api/evidence/openapi.json` 增加 `servers`（按 `X-Forwarded-Proto` + `Host`）与错误码 enum。
+
 ## 0.8.8 · 2026-12-13
 
 - **页面能建 / 改业务单元了**：BFF 新增四个写代理 —— 创建单元、编辑单元、退役单元、
