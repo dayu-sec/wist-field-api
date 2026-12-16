@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 0.10.0 · 2026-12-17
+
+- **新增流量拓扑聚合代理** `GET /api/flows/aggregate`：拆 `tenant` 后透传证据服务
+  `/internal/flows/aggregate`，并在 OpenAPI 里登记聚合响应与 `min_bytes` / `limit` /
+  `bucket_seconds` / `port` / `peer_port` 参数（单平面 `internet` / `full`，不收 `all`）。
+- **`GET /api/flows` 透传 `port` / `peer_port`**：供流量拓扑边下钻到窗口明细，
+  OpenAPI 参数清单同步补齐。
+
 ## 0.9.0 · 2026-12-14
 
 - **`/api/api-status` 对齐接口展示契约**：补齐 `enabled` / `listen_addr` /

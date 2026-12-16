@@ -157,6 +157,7 @@ pub fn router(state: AppState) -> Router {
         // 静态段声明在前，与上方证据路由同一顺序约定。
         .route("/api/flows", get(list_flows))
         .route("/api/flows/peers", get(list_flow_peers))
+        .route("/api/flows/aggregate", get(list_flow_aggregate))
         .route(
             "/api/evidence/{cmd_id}",
             get(get_evidence).post(presign_evidence),
@@ -1048,6 +1049,32 @@ async fn list_flow_peers(
     };
     let query = Some(rest).filter(|raw| !raw.is_empty());
     match state.evidence.flow_peers(&tenant, query.as_deref()).await {
+        Ok(response) => passthrough(response),
+        Err(err) => upstream_failed(err),
+    }
+}
+
+/// `GET /api/flows/aggregate?...`：流量拓扑聚合（透传证据读口的 `/internal/flows/aggregate`）。
+async fn list_flow_aggregate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let principal = match authorize_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(response) => return *response,
+    };
+    let (requested, rest) = split_tenant(query.as_deref().unwrap_or(""));
+    let tenant = match resolve_tenant(&state, &principal, requested.as_deref()) {
+        Ok(tenant) => tenant,
+        Err(err) => return tenant_error(err),
+    };
+    let query = Some(rest).filter(|raw| !raw.is_empty());
+    match state
+        .evidence
+        .flow_aggregate(&tenant, query.as_deref())
+        .await
+    {
         Ok(response) => passthrough(response),
         Err(err) => upstream_failed(err),
     }

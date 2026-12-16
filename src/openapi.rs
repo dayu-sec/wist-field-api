@@ -208,6 +208,58 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                         "flows_out": { "type": "integer" },
                         "bytes_out": { "type": "integer" }
                     }
+                },
+                "FlowEdgeRow": {
+                    "type": "object",
+                    "description": "一条聚合边：主机 ↔ 对端（协议 + 对端端口）。`in`/`out` 是相对被观测网卡的方向，不是发起方。",
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "host_name": { "type": ["string", "null"] },
+                        "peer_addr": { "type": "string" },
+                        "protocol": { "type": "string", "enum": ["1", "6", "17", "58"] },
+                        "peer_port": { "type": "string", "description": "出站看 dstport、入站看 srcport；ICMP 固定 `0`。" },
+                        "bytes_in": { "type": "integer" },
+                        "bytes_out": { "type": "integer" },
+                        "packets_in": { "type": "integer" },
+                        "packets_out": { "type": "integer" },
+                        "windows_in": { "type": "integer" },
+                        "windows_out": { "type": "integer" },
+                        "first_seen": { "type": "string", "format": "date-time" },
+                        "last_seen": { "type": "string", "format": "date-time" },
+                        "initiator": { "type": "string", "enum": ["local", "remote", "unknown"], "description": "v2 预留；v1 恒为 unknown。" }
+                    }
+                },
+                "FlowBucketRow": {
+                    "type": "object",
+                    "properties": {
+                        "start": { "type": "string", "format": "date-time" },
+                        "bytes_in": { "type": "integer" },
+                        "bytes_out": { "type": "integer" },
+                        "packets_in": { "type": "integer" },
+                        "packets_out": { "type": "integer" },
+                        "windows": { "type": "integer" },
+                        "peers": { "type": "integer", "description": "桶内不同对端地址数。" }
+                    }
+                },
+                "FlowCoverage": {
+                    "type": "object",
+                    "properties": {
+                        "truncated_windows": { "type": "integer" },
+                        "partial_windows": { "type": "integer" }
+                    }
+                },
+                "FlowAggregatePage": {
+                    "type": "object",
+                    "description": "流量拓扑聚合：Top-N 边 + 时间桶。单平面，不做跨面合并。",
+                    "properties": {
+                        "plane": { "type": "string", "enum": ["internet", "full"] },
+                        "total_edges": { "type": "integer", "description": "满足筛选的分组总数（阈值与 Top-N 之前）。" },
+                        "hidden_edges": { "type": "integer", "description": "因 min_bytes 被隐藏的边数。" },
+                        "truncated": { "type": "boolean", "description": "达到阈值的边超过 limit。" },
+                        "edges": { "type": "array", "items": { "$ref": "#/components/schemas/FlowEdgeRow" } },
+                        "buckets": { "type": "array", "items": { "$ref": "#/components/schemas/FlowBucketRow" } },
+                        "coverage": { "$ref": "#/components/schemas/FlowCoverage" }
+                    }
                 }
             }
         },
@@ -224,6 +276,8 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                         { "name": "peer", "in": "query", "required": false, "description": "对端地址：源 / 宿任一侧命中（必须是 IP）。", "schema": { "type": "string" } },
                         { "name": "direction", "in": "query", "required": false, "schema": { "type": "string", "enum": ["in", "out"] } },
                         { "name": "protocol", "in": "query", "required": false, "schema": { "type": "string", "enum": ["1", "6", "17", "58"] } },
+                        { "name": "port", "in": "query", "required": false, "description": "端口：源或宿任一侧命中（0..65535）。", "schema": { "type": "string" } },
+                        { "name": "peer_port", "in": "query", "required": false, "description": "对端端口：出站看 dstport、入站看 srcport（0..65535）。", "schema": { "type": "string" } },
                         { "name": "exclude", "in": "query", "required": false, "description": "逗号分隔的排除地址：源 / 宿任一侧命中就不返回。逐项校验，非法 IP 回 400。", "schema": { "type": "string" } },
                         { "name": "bytes_gt", "in": "query", "required": false, "description": "字节下限：只返回 bytes 严格大于该值的行。非负整数，非法值回 400。", "schema": { "type": "integer", "minimum": 0 } },
                         { "name": "plane", "in": "query", "required": false, "description": "观测面：`internet`（默认，只留一端是公网）/ `full`（网卡全流量，不做地址过滤，不得与前者相加）/ `all`（两个面都回，仅列表）。", "schema": { "type": "string", "enum": ["internet", "full", "all"], "default": "internet" } },
@@ -257,6 +311,37 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                         "200": { "description": "按主机汇总", "content": { "application/json": { "schema": { "type": "object", "properties": { "hosts": { "type": "array", "items": { "$ref": "#/components/schemas/FlowPeerRow" } } } } } } },
                         "400": error_response("缺少 / 非法的 `addr`（`flow_query_invalid`）"),
                         "401": error_response("令牌缺失 / 过期 / 被撤销"),
+                        "502": error_response("证据服务不可用（`field_upstream_failed`）")
+                    }
+                }
+            },
+            "/api/flows/aggregate": {
+                "get": {
+                    "summary": "流量拓扑聚合（Top-N 边 + 时间桶）",
+                    "description": "透传证据读口的 `/internal/flows/aggregate`。按 `(host_id, peer_addr, protocol, peer_port)` 聚合 \
+                                    `in`/`out` 字节 / 包 / 窗口数，供拓扑图使用。必须指定单个平面（`internet` / `full`，不支持 `all`，\
+                                    两个面不得相加）。`min_bytes` 只隐藏低阈值边，不丢数据（`hidden_edges` 回显数量）。",
+                    "tags": ["主机流量"],
+                    "parameters": [
+                        { "name": "host_id", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "peer", "in": "query", "required": false, "description": "对端地址：源 / 宿任一侧命中（必须是 IP）。", "schema": { "type": "string" } },
+                        { "name": "direction", "in": "query", "required": false, "schema": { "type": "string", "enum": ["in", "out"] } },
+                        { "name": "protocol", "in": "query", "required": false, "schema": { "type": "string", "enum": ["1", "6", "17", "58"] } },
+                        { "name": "port", "in": "query", "required": false, "description": "端口：源或宿任一侧命中（0..65535）。", "schema": { "type": "string" } },
+                        { "name": "peer_port", "in": "query", "required": false, "description": "对端端口：出站看 dstport、入站看 srcport（0..65535）。", "schema": { "type": "string" } },
+                        { "name": "exclude", "in": "query", "required": false, "description": "逗号分隔的排除地址。", "schema": { "type": "string" } },
+                        { "name": "plane", "in": "query", "required": false, "description": "观测面：`internet`（默认）/ `full`。不支持 `all`。", "schema": { "type": "string", "enum": ["internet", "full"], "default": "internet" } },
+                        { "name": "since", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
+                        { "name": "until", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
+                        { "name": "min_bytes", "in": "query", "required": false, "description": "边总字节（in+out）下限；低于它的边只计入 hidden_edges。", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+                        { "name": "limit", "in": "query", "required": false, "description": "Top-N 边数，缺省 200，最大 500。", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 200 } },
+                        { "name": "bucket_seconds", "in": "query", "required": false, "description": "时间桶宽度（秒），缺省 300，范围 60..86400，桶数上限 1000。", "schema": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 300 } }
+                    ],
+                    "responses": {
+                        "200": json_response("聚合边与时间桶", "FlowAggregatePage"),
+                        "400": error_response("参数不对（`flow_query_invalid`）"),
+                        "401": error_response("令牌缺失 / 过期 / 被撤销"),
+                        "404": error_response("该客户没有流数据或调用方无流量读权限"),
                         "502": error_response("证据服务不可用（`field_upstream_failed`）")
                     }
                 }

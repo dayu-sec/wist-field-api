@@ -325,6 +325,7 @@ async fn spawn_stub_full(healthz_body: Value, vm_labels: Vec<String>) -> String 
         .route("/internal/evidence", get(stub_list))
         .route("/internal/flows", get(stub_flows))
         .route("/internal/flows/peers", get(stub_flows))
+        .route("/internal/flows/aggregate", get(stub_flows))
         .route(
             "/internal/evidence/{artifact_id}",
             get(stub_get).post(stub_presign),
@@ -476,6 +477,75 @@ async fn flow_queries_reach_the_evidence_read_port() {
     let (status, body) = call(&app, request).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["seen_query"], "addr=1.1.1.1&plane=full");
+
+    // 流量拓扑聚合：不带查询参数时也透传；带了参数仍原样到上游。
+    let request = Request::builder()
+        .uri("/api/flows/aggregate")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["seen_query"].is_null(),
+        "无查询参数时不应拼问号：{body}"
+    );
+    assert_eq!(body["seen_tenant"], "t-001");
+
+    let request = Request::builder()
+        .uri("/api/flows/aggregate?host_id=host-1&min_bytes=1024&plane=full")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["seen_query"],
+        "host_id=host-1&min_bytes=1024&plane=full"
+    );
+    assert_eq!(body["seen_tenant"], "t-001");
+
+    // `tenant` 同样先拆出来校验，越界客户与其余流接口同一道闸。
+    let request = Request::builder()
+        .uri("/api/flows/aggregate?tenant=t-999&host_id=host-1")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "tenant_not_allowed");
+
+    // 空 `tenant=` 在单客户站点回落默认值，且不留在透传查询串里。
+    let request = Request::builder()
+        .uri("/api/flows/aggregate?tenant=&plane=full")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["seen_query"], "plane=full");
+    assert_eq!(body["seen_tenant"], "t-001");
+
+    let request = Request::builder()
+        .uri("/api/flows/aggregate?tenant=")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["seen_query"].is_null(),
+        "tenant 拆完后没有查询参数：{body}"
+    );
+    assert_eq!(body["seen_tenant"], "t-001");
+
+    // 聚合端点也走同一道操作者头闸门。
+    let request = Request::builder()
+        .uri("/api/flows/aggregate")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 }
 
 #[tokio::test]
@@ -581,6 +651,7 @@ async fn evidence_openapi_describes_the_browser_facing_read_surface() {
         "/api/evidence/{cmd_id}/content",
         "/api/flows",
         "/api/flows/peers",
+        "/api/flows/aggregate",
     ] {
         assert!(body["paths"].get(path).is_some(), "missing {path}: {body}");
     }
@@ -621,6 +692,30 @@ async fn evidence_openapi_describes_the_browser_facing_read_surface() {
         plane("/api/flows/peers")["schema"]["enum"],
         json!(["internet", "full"]),
         "对端反查不能收 `all`：那正是两族相加"
+    );
+    assert_eq!(
+        plane("/api/flows/aggregate")["schema"]["enum"],
+        json!(["internet", "full"]),
+        "聚合视图不能收 `all`：两个面不得混算"
+    );
+    // 聚合响应的 schema 与关键参数（桶宽 / 阈值）都在清单里。
+    assert!(
+        body["components"]["schemas"]
+            .get("FlowAggregatePage")
+            .is_some()
+    );
+    assert!(body["components"]["schemas"].get("FlowEdgeRow").is_some());
+    let aggregate_params = params("/api/flows/aggregate");
+    for name in ["min_bytes", "limit", "bucket_seconds", "port", "peer_port"] {
+        assert!(
+            aggregate_params.iter().any(|item| item["name"] == name),
+            "missing aggregate parameter {name}"
+        );
+    }
+    assert_eq!(
+        body["paths"]["/api/flows/aggregate"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/FlowAggregatePage"
     );
     assert_eq!(
         body["paths"]["/api/evidence/{cmd_id}:presign"]["post"]["responses"]["200"]["content"]["application/json"]

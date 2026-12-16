@@ -136,6 +136,21 @@ impl EvidenceClient {
         self.send(Method::GET, &path, tenant).await
     }
 
+    /// 流量拓扑聚合（上游的 `/internal/flows/aggregate`）。
+    ///
+    /// 筛选 / 桶宽 / 阈值全部由上游校验，BFF 只拆 `tenant`、其余原样透传。
+    pub async fn flow_aggregate(
+        &self,
+        tenant: &str,
+        query: Option<&str>,
+    ) -> Result<UpstreamResponse, String> {
+        let path = match query.filter(|value| !value.is_empty()) {
+            Some(query) => format!("/internal/flows/aggregate?{query}"),
+            None => "/internal/flows/aggregate".to_string(),
+        };
+        self.send(Method::GET, &path, tenant).await
+    }
+
     /// 流记录的入库计数（证据读口 `/internal/flows/stats`；老服务 404）。
     ///
     /// 与 `/internal/evidence/stats` 同一口径（累计条数 + 最后一次写入），
