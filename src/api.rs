@@ -158,6 +158,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/flows", get(list_flows))
         .route("/api/flows/peers", get(list_flow_peers))
         .route("/api/flows/aggregate", get(list_flow_aggregate))
+        .route("/api/flows/internal", get(list_flow_internal))
         .route(
             "/api/evidence/{cmd_id}",
             get(get_evidence).post(presign_evidence),
@@ -1073,6 +1074,32 @@ async fn list_flow_aggregate(
     match state
         .evidence
         .flow_aggregate(&tenant, query.as_deref())
+        .await
+    {
+        Ok(response) => passthrough(response),
+        Err(err) => upstream_failed(err),
+    }
+}
+
+/// `GET /api/flows/internal?...`：内网关注会话查询（透传证据读口的 `/internal/flows/internal`）。
+async fn list_flow_internal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let principal = match authorize_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(response) => return *response,
+    };
+    let (requested, rest) = split_tenant(query.as_deref().unwrap_or(""));
+    let tenant = match resolve_tenant(&state, &principal, requested.as_deref()) {
+        Ok(tenant) => tenant,
+        Err(err) => return tenant_error(err),
+    };
+    let query = Some(rest).filter(|raw| !raw.is_empty());
+    match state
+        .evidence
+        .flow_internal(&tenant, query.as_deref())
         .await
     {
         Ok(response) => passthrough(response),

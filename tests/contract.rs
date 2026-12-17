@@ -326,6 +326,7 @@ async fn spawn_stub_full(healthz_body: Value, vm_labels: Vec<String>) -> String 
         .route("/internal/flows", get(stub_flows))
         .route("/internal/flows/peers", get(stub_flows))
         .route("/internal/flows/aggregate", get(stub_flows))
+        .route("/internal/flows/internal", get(stub_flows))
         .route(
             "/internal/evidence/{artifact_id}",
             get(stub_get).post(stub_presign),
@@ -539,6 +540,39 @@ async fn flow_queries_reach_the_evidence_read_port() {
     );
     assert_eq!(body["seen_tenant"], "t-001");
 
+    // 内网关注会话：与其余流接口同一套透传与租户闸。
+    let request = Request::builder()
+        .uri("/api/flows/internal?rule_id=internal-watch&traffic_role=forwarded")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["seen_query"],
+        "rule_id=internal-watch&traffic_role=forwarded"
+    );
+    assert_eq!(body["seen_tenant"], "t-001");
+
+    let request = Request::builder()
+        .uri("/api/flows/internal")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["seen_query"].is_null(), "{body}");
+    assert_eq!(body["seen_tenant"], "t-001");
+
+    let request = Request::builder()
+        .uri("/api/flows/internal?tenant=t-999&rule_id=r")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "tenant_not_allowed");
+
     // 聚合端点也走同一道操作者头闸门。
     let request = Request::builder()
         .uri("/api/flows/aggregate")
@@ -652,6 +686,7 @@ async fn evidence_openapi_describes_the_browser_facing_read_surface() {
         "/api/flows",
         "/api/flows/peers",
         "/api/flows/aggregate",
+        "/api/flows/internal",
     ] {
         assert!(body["paths"].get(path).is_some(), "missing {path}: {body}");
     }
@@ -705,6 +740,35 @@ async fn evidence_openapi_describes_the_browser_facing_read_surface() {
             .is_some()
     );
     assert!(body["components"]["schemas"].get("FlowEdgeRow").is_some());
+    assert!(
+        body["components"]["schemas"]
+            .get("InternalFlowPage")
+            .is_some()
+    );
+    assert!(
+        body["components"]["schemas"]
+            .get("InternalFlowRow")
+            .is_some()
+    );
+    let internal_params = params("/api/flows/internal");
+    for name in [
+        "rule_id",
+        "traffic_role",
+        "instigated_by",
+        "initiated_direction",
+        "since",
+        "until",
+    ] {
+        assert!(
+            internal_params.iter().any(|item| item["name"] == name),
+            "missing internal flow parameter {name}"
+        );
+    }
+    assert_eq!(
+        body["paths"]["/api/flows/internal"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/InternalFlowPage"
+    );
     let aggregate_params = params("/api/flows/aggregate");
     for name in ["min_bytes", "limit", "bucket_seconds", "port", "peer_port"] {
         assert!(
@@ -2113,6 +2177,7 @@ async fn a_token_scoped_out_of_the_deployment_is_refused_everywhere() {
         "/api/evidence",
         "/api/evidence?tenant=t-001",
         "/api/flows",
+        "/api/flows/internal",
         "/api/metrics",
     ] {
         let (status, body) = call(&app, bearer_get(uri, SCOPED_TOKEN)).await;

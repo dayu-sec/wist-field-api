@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.11.0 · 2026-12-17
+
+- **新增内网关注会话代理** `GET /api/flows/internal`：拆 `tenant` 后透传证据服务
+  `/internal/flows/internal`，并在 OpenAPI 里登记 `InternalFlowRow` / `InternalFlowPage` 与筛选参数
+  （`rule_id` / 时间重叠 / 来源三字段），供内网关注流记录查询。
+- **OpenAPI 同步流记录 v2 双读**：`FlowRow` 补 `traffic_role` / `instigated_by` /
+  `initiated_direction` / `tcp_flags`，`/api/flows` 与 `/api/flows/aggregate` 补三个
+  来源筛选参数；`FlowEdgeRow.initiator` 说明改为聚合自 `instigated_by`。
+  筛选与响应字段本身是原样透传证据服务，BFF 不改透传逻辑。
+
 ## 0.10.0 · 2026-12-17
 
 - **新增流量拓扑聚合代理** `GET /api/flows/aggregate`：拆 `tenant` 后透传证据服务

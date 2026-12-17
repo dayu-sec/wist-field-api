@@ -168,7 +168,7 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                 },
                 "FlowRow": {
                     "type": "object",
-                    "description": "一个五元组窗口的聚合值（`wist.host_flow/v1`）。方向是相对主机的。",
+                    "description": "一个五元组窗口的聚合值（`wist.host_flow/v1` 或 `v2`）。方向是相对主机的。",
                     "properties": {
                         "host_id": { "type": "string" },
                         "host_name": { "type": ["string", "null"] },
@@ -187,7 +187,11 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                         "bytes": { "type": "integer" },
                         "truncated": { "type": "boolean", "description": "采集侧窗口被截断，计数偏低。" },
                         "partial": { "type": "boolean", "description": "本窗口只覆盖了一部分。" },
-                        "partial_reason": { "type": ["string", "null"] }
+                        "partial_reason": { "type": ["string", "null"] },
+                        "traffic_role": { "type": "string", "enum": ["endpoint", "forwarded", "unknown"], "description": "连接来源（v2）：本机是端点还是转发者；v1 历史行恒为 unknown。" },
+                        "instigated_by": { "type": "string", "enum": ["local", "remote", "unknown"], "description": "发起方（v2）：仅 endpoint 可为 local/remote；v1 历史行恒为 unknown。" },
+                        "initiated_direction": { "type": "string", "enum": ["in", "out", "unknown"], "description": "发起握手包方向（v2）；v1 历史行恒为 unknown。" },
+                        "tcp_flags": { "type": ["string", "null"], "enum": ["syn", "syn+ack", null], "description": "握手证据包的规范标志串（v2，仅证据存在时）；v1 为 null。" }
                     }
                 },
                 "FlowListPage": {
@@ -226,7 +230,7 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                         "windows_out": { "type": "integer" },
                         "first_seen": { "type": "string", "format": "date-time" },
                         "last_seen": { "type": "string", "format": "date-time" },
-                        "initiator": { "type": "string", "enum": ["local", "remote", "unknown"], "description": "v2 预留；v1 恒为 unknown。" }
+                        "initiator": { "type": "string", "enum": ["local", "remote", "unknown"], "description": "边级发起方：聚合自记录 `instigated_by`；只出现同一侧才给出该侧，冲突或全 unknown（含 v1 历史行）时为 unknown。" }
                     }
                 },
                 "FlowBucketRow": {
@@ -260,6 +264,43 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                         "buckets": { "type": "array", "items": { "$ref": "#/components/schemas/FlowBucketRow" } },
                         "coverage": { "$ref": "#/components/schemas/FlowCoverage" }
                     }
+                },
+                "InternalFlowRow": {
+                    "type": "object",
+                    "description": "一条内网关注会话记录的一个方向（`wist.internal_flow/v1`，独立表，非 60s 窗口）。",
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "host_name": { "type": ["string", "null"] },
+                        "ifname": { "type": "string" },
+                        "rule_id": { "type": "string", "description": "命中的内网关注规则标识。" },
+                        "direction": { "type": "string", "enum": ["in", "out"] },
+                        "protocol": { "type": "string", "enum": ["1", "6", "17", "58"] },
+                        "srcaddr": { "type": "string" },
+                        "srcport": { "type": "string" },
+                        "dstaddr": { "type": "string" },
+                        "dstport": { "type": "string" },
+                        "icmp_type": { "type": ["string", "null"] },
+                        "icmp_code": { "type": ["string", "null"] },
+                        "traffic_role": { "type": "string", "enum": ["endpoint", "forwarded", "unknown"] },
+                        "instigated_by": { "type": "string", "enum": ["local", "remote", "unknown"] },
+                        "initiated_direction": { "type": "string", "enum": ["in", "out", "unknown"] },
+                        "tcp_flags": { "type": ["string", "null"], "description": "握手证据串：`syn` / `syn+ack`。" },
+                        "first_seen": { "type": "string", "format": "date-time" },
+                        "last_seen": { "type": "string", "format": "date-time" },
+                        "packets": { "type": "integer" },
+                        "bytes": { "type": "integer" },
+                        "truncated": { "type": "boolean" },
+                        "dropped": { "type": "integer" },
+                        "partial": { "type": "boolean" },
+                        "partial_reason": { "type": ["string", "null"] }
+                    }
+                },
+                "InternalFlowPage": {
+                    "type": "object",
+                    "properties": {
+                        "rows": { "type": "array", "items": { "$ref": "#/components/schemas/InternalFlowRow" } },
+                        "next_cursor": { "type": ["string", "null"] }
+                    }
                 }
             }
         },
@@ -281,6 +322,9 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                         { "name": "exclude", "in": "query", "required": false, "description": "逗号分隔的排除地址：源 / 宿任一侧命中就不返回。逐项校验，非法 IP 回 400。", "schema": { "type": "string" } },
                         { "name": "bytes_gt", "in": "query", "required": false, "description": "字节下限：只返回 bytes 严格大于该值的行。非负整数，非法值回 400。", "schema": { "type": "integer", "minimum": 0 } },
                         { "name": "plane", "in": "query", "required": false, "description": "观测面：`internet`（默认，只留一端是公网）/ `full`（网卡全流量，不做地址过滤，不得与前者相加）/ `all`（两个面都回，仅列表）。", "schema": { "type": "string", "enum": ["internet", "full", "all"], "default": "internet" } },
+                        { "name": "traffic_role", "in": "query", "required": false, "description": "连接来源（v2 筛选）：`endpoint` / `forwarded` / `unknown`；v1 历史行归 unknown。", "schema": { "type": "string", "enum": ["endpoint", "forwarded", "unknown"] } },
+                        { "name": "instigated_by", "in": "query", "required": false, "description": "发起方（v2 筛选）：`local` / `remote` / `unknown`；v1 历史行归 unknown。", "schema": { "type": "string", "enum": ["local", "remote", "unknown"] } },
+                        { "name": "initiated_direction", "in": "query", "required": false, "description": "发起握手包方向（v2 筛选）：`in` / `out` / `unknown`；v1 历史行归 unknown。", "schema": { "type": "string", "enum": ["in", "out", "unknown"] } },
                         { "name": "since", "in": "query", "required": false, "description": "RFC 3339；缺省 `until - 1h`。", "schema": { "type": "string", "format": "date-time" } },
                         { "name": "until", "in": "query", "required": false, "description": "RFC 3339，半开区间上界；缺省现在。窗最长 31 天。", "schema": { "type": "string", "format": "date-time" } },
                         { "name": "limit", "in": "query", "required": false, "description": "每页条数，缺省 500，最大 5000。", "schema": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 500 } },
@@ -331,6 +375,9 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                         { "name": "peer_port", "in": "query", "required": false, "description": "对端端口：出站看 dstport、入站看 srcport（0..65535）。", "schema": { "type": "string" } },
                         { "name": "exclude", "in": "query", "required": false, "description": "逗号分隔的排除地址。", "schema": { "type": "string" } },
                         { "name": "plane", "in": "query", "required": false, "description": "观测面：`internet`（默认）/ `full`。不支持 `all`。", "schema": { "type": "string", "enum": ["internet", "full"], "default": "internet" } },
+                        { "name": "traffic_role", "in": "query", "required": false, "description": "连接来源（v2 筛选）：`endpoint` / `forwarded` / `unknown`；v1 历史行归 unknown。", "schema": { "type": "string", "enum": ["endpoint", "forwarded", "unknown"] } },
+                        { "name": "instigated_by", "in": "query", "required": false, "description": "发起方（v2 筛选）：`local` / `remote` / `unknown`；v1 历史行归 unknown。", "schema": { "type": "string", "enum": ["local", "remote", "unknown"] } },
+                        { "name": "initiated_direction", "in": "query", "required": false, "description": "发起握手包方向（v2 筛选）：`in` / `out` / `unknown`；v1 历史行归 unknown。", "schema": { "type": "string", "enum": ["in", "out", "unknown"] } },
                         { "name": "since", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
                         { "name": "until", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
                         { "name": "min_bytes", "in": "query", "required": false, "description": "边总字节（in+out）下限；低于它的边只计入 hidden_edges。", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
@@ -339,6 +386,39 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                     ],
                     "responses": {
                         "200": json_response("聚合边与时间桶", "FlowAggregatePage"),
+                        "400": error_response("参数不对（`flow_query_invalid`）"),
+                        "401": error_response("令牌缺失 / 过期 / 被撤销"),
+                        "404": error_response("该客户没有流数据或调用方无流量读权限"),
+                        "502": error_response("证据服务不可用（`field_upstream_failed`）")
+                    }
+                }
+            },
+            "/api/flows/internal": {
+                "get": {
+                    "summary": "内网关注会话（按时间倒序）",
+                    "description": "透传证据读口的 `/internal/flows/internal`（`wist.internal_flow/v1`，独立会话表）。\
+                                   时间窗按会话重叠判定（`last_seen >= since && first_seen < until`），没有 `plane` 参数；\
+                                   与公网/全流量窗口记录不得相加。",
+                    "tags": ["主机流量"],
+                    "parameters": [
+                        { "name": "host_id", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "rule_id", "in": "query", "required": false, "description": "命中的内网关注规则标识。", "schema": { "type": "string" } },
+                        { "name": "peer", "in": "query", "required": false, "description": "对端地址：源 / 宿任一侧命中（必须是 IP）。", "schema": { "type": "string" } },
+                        { "name": "direction", "in": "query", "required": false, "schema": { "type": "string", "enum": ["in", "out"] } },
+                        { "name": "protocol", "in": "query", "required": false, "schema": { "type": "string", "enum": ["1", "6", "17", "58"] } },
+                        { "name": "port", "in": "query", "required": false, "description": "端口：源或宿任一侧命中（0..65535）。", "schema": { "type": "string" } },
+                        { "name": "peer_port", "in": "query", "required": false, "description": "对端端口：出站看 dstport、入站看 srcport（0..65535）。", "schema": { "type": "string" } },
+                        { "name": "exclude", "in": "query", "required": false, "description": "逗号分隔的排除地址。", "schema": { "type": "string" } },
+                        { "name": "traffic_role", "in": "query", "required": false, "schema": { "type": "string", "enum": ["endpoint", "forwarded", "unknown"] } },
+                        { "name": "instigated_by", "in": "query", "required": false, "schema": { "type": "string", "enum": ["local", "remote", "unknown"] } },
+                        { "name": "initiated_direction", "in": "query", "required": false, "schema": { "type": "string", "enum": ["in", "out", "unknown"] } },
+                        { "name": "since", "in": "query", "required": false, "description": "RFC 3339；缺省 `until - 1h`。", "schema": { "type": "string", "format": "date-time" } },
+                        { "name": "until", "in": "query", "required": false, "description": "RFC 3339，半开区间上界；缺省现在。窗最长 31 天。", "schema": { "type": "string", "format": "date-time" } },
+                        { "name": "limit", "in": "query", "required": false, "description": "每页条数，缺省 500，最大 5000。", "schema": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 500 } },
+                        { "name": "cursor", "in": "query", "required": false, "description": "上一页返回的 `next_cursor`。", "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": json_response("内网关注会话页", "InternalFlowPage"),
                         "400": error_response("参数不对（`flow_query_invalid`）"),
                         "401": error_response("令牌缺失 / 过期 / 被撤销"),
                         "404": error_response("该客户没有流数据或调用方无流量读权限"),

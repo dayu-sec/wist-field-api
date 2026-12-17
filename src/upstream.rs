@@ -151,6 +151,22 @@ impl EvidenceClient {
         self.send(Method::GET, &path, tenant).await
     }
 
+    /// 内网关注会话查询（上游的 `/internal/flows/internal`）。
+    ///
+    /// 会话级记录（`wist.internal_flow/v1`）：筛选与时间窗语义（按重叠）全在上游，
+    /// BFF 只拆 `tenant`、其余原样透传。
+    pub async fn flow_internal(
+        &self,
+        tenant: &str,
+        query: Option<&str>,
+    ) -> Result<UpstreamResponse, String> {
+        let path = match query.filter(|value| !value.is_empty()) {
+            Some(query) => format!("/internal/flows/internal?{query}"),
+            None => "/internal/flows/internal".to_string(),
+        };
+        self.send(Method::GET, &path, tenant).await
+    }
+
     /// 流记录的入库计数（证据读口 `/internal/flows/stats`；老服务 404）。
     ///
     /// 与 `/internal/evidence/stats` 同一口径（累计条数 + 最后一次写入），
