@@ -157,6 +157,8 @@ pub struct DistributionConfig {
     pub interval_secs: u64,
     /// 分发历史落盘路径；`None` = 只保留在内存。
     pub history_path: Option<PathBuf>,
+    /// 中心 HTTPS 信任锚（可选 PEM CA 文件）；`None` = 只信任系统根。
+    pub ca_file: Option<PathBuf>,
     pub targets: Vec<DistributionTarget>,
 }
 
@@ -165,6 +167,7 @@ impl Default for DistributionConfig {
         Self {
             interval_secs: 300,
             history_path: None,
+            ca_file: None,
             targets: Vec::new(),
         }
     }
@@ -265,7 +268,8 @@ fn load_distribution_config(
     let raw = fs_read_to_string(&path)?;
     let raw: RawDistribution = toml::from_str(&raw)
         .with_context(|| format!("parse distribution config {}", path.display()))?;
-    resolve_distribution(raw, atlas, credentials, env)
+    let base_dir = path.parent().unwrap_or_else(|| Path::new(""));
+    resolve_distribution(raw, atlas, credentials, env, base_dir)
 }
 
 fn fs_read_to_string(path: &Path) -> anyhow::Result<String> {
@@ -352,6 +356,9 @@ struct RawDistribution {
     interval_secs: u64,
     #[serde(default)]
     history_path: String,
+    /// 中心 HTTPS 信任锚（可选 CA PEM 文件）；空 = 系统根。
+    #[serde(default)]
+    ca_file: String,
     #[serde(default)]
     targets: Vec<RawDistributionTarget>,
 }
@@ -361,6 +368,7 @@ impl Default for RawDistribution {
         Self {
             interval_secs: default_distribution_interval(),
             history_path: String::new(),
+            ca_file: String::new(),
             targets: Vec::new(),
         }
     }
@@ -709,6 +717,7 @@ fn resolve_distribution(
     atlas: Option<&AtlasConfig>,
     credentials: Option<&CredentialsConfig>,
     env: &EnvDict,
+    base_dir: &Path,
 ) -> anyhow::Result<DistributionConfig> {
     if raw.interval_secs == 0 {
         bail!("distribution.interval_secs must be > 0");
@@ -768,9 +777,21 @@ fn resolve_distribution(
     } else {
         Some(PathBuf::from(expand(env, &raw.history_path)?))
     };
+    let ca_file = if raw.ca_file.trim().is_empty() {
+        None
+    } else {
+        let expanded = expand(env, &raw.ca_file)?;
+        let path = PathBuf::from(expanded.trim());
+        Some(if path.is_absolute() {
+            path
+        } else {
+            base_dir.join(path)
+        })
+    };
     Ok(DistributionConfig {
         interval_secs: raw.interval_secs,
         history_path,
+        ca_file,
         targets,
     })
 }
@@ -991,7 +1012,7 @@ mod tests {
     fn distribution_config(raw: &str) -> anyhow::Result<DistributionConfig> {
         let raw: RawDistribution = toml::from_str(raw)?;
         let atlas = atlas_for_distribution();
-        resolve_distribution(raw, Some(&atlas), None, &EnvDict::new())
+        resolve_distribution(raw, Some(&atlas), None, &EnvDict::new(), Path::new(""))
     }
 
     #[test]
@@ -1038,8 +1059,14 @@ mod tests {
             store_path: "/var/lib/wist-field-api/credentials.json".into(),
             required_roles: vec!["read".to_string()],
         };
-        let config = resolve_distribution(raw, Some(&atlas), Some(&credentials), &EnvDict::new())
-            .expect("distribution should derive history path");
+        let config = resolve_distribution(
+            raw,
+            Some(&atlas),
+            Some(&credentials),
+            &EnvDict::new(),
+            Path::new(""),
+        )
+        .expect("distribution should derive history path");
         assert_eq!(config.interval_secs, 60);
         assert_eq!(
             config.history_path,
@@ -1104,7 +1131,7 @@ mod tests {
             "#,
         )
         .expect("distribution toml");
-        let missing_atlas = resolve_distribution(raw, None, None, &EnvDict::new())
+        let missing_atlas = resolve_distribution(raw, None, None, &EnvDict::new(), Path::new(""))
             .expect_err("distribution needs atlas");
         assert!(
             missing_atlas

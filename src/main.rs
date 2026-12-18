@@ -41,10 +41,17 @@ async fn main() -> anyhow::Result<()> {
     let evidence = EvidenceClient::new(&config.evidence)?;
     // 探活 / 自检都是**回环与内网**调用：不能让 `HTTP_PROXY` 把它们发出去
     // （文档 §6.1：必须 `no_proxy()`，否则代理会替我们“验证”一个不相干的端点）。
-    let http = reqwest::Client::builder()
+    let mut http_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(config.evidence.timeout_secs))
-        .no_proxy()
-        .build()?;
+        .no_proxy();
+    if let Some(ca_file) = config.distribution.ca_file.as_deref() {
+        let pem = std::fs::read(ca_file)
+            .with_context(|| format!("read distribution ca file {}", ca_file.display()))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .with_context(|| format!("parse distribution ca file {}", ca_file.display()))?;
+        http_builder = http_builder.add_root_certificate(cert);
+    }
+    let http = http_builder.build()?;
 
     log::info!(
         "wist-field-api starting: listen={} auth={:?} evidence={} atlas={}",

@@ -2222,6 +2222,7 @@ async fn distribution_run_pushes_atlas_exports_to_center_snapshots() {
     cfg.distribution = DistributionConfig {
         interval_secs: 300,
         history_path: Some(history_path.clone()),
+        ca_file: None,
         targets: vec![
             DistributionTarget {
                 id: "center-sau".to_string(),

@@ -113,6 +113,8 @@ atlas GET /api/secure-access-units/export?tenant=<cust_id>
 ```toml
 # distribution.toml
 interval_secs = 300
+# 中心私有 CA 的 PEM 路径（可选；不写只信任系统根）
+# ca_file = "/sec/center-ca.pem"
 
 [[targets]]
 id                = "center-secure-access"

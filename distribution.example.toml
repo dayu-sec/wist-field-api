@@ -12,6 +12,8 @@
 interval_secs = 300
 # 默认跟凭据状态表同目录（/var/lib/wist-field-api/distribution-history.json），可覆盖：
 # history_path = "/var/lib/wist-field-api/distribution-history.json"
+# 中心用私有 CA 签发 HTTPS 证书时，给出 PEM CA 文件路径（相对 distribution.toml 或绝对路径）：
+# ca_file = "/sec/center-ca.pem"
 
 [[targets]]
 id = "center-secure-access"

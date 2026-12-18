@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.12.1 · 2026-12-18
+
+- **数据分发支持中心私有 CA**：`distribution.toml` 新增可选 `ca_file`（PEM，相对 distribution.toml 或绝对路径），
+  启动时作为额外信任锚加入 HTTP 客户端；用于中心快照端点为私有 CA 签发证书的部署。
+
 ## 0.12.0 · 2026-12-18
 
 - **数据分发**：新增独立配置文件 `distribution.toml`（`WIST_FIELD_DISTRIBUTION_CONFIG` 指定，或默认取主配置同目录；
