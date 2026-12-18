@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.12.0 · 2026-12-18
+
+- **数据分发**：新增独立配置文件 `distribution.toml`（`WIST_FIELD_DISTRIBUTION_CONFIG` 指定，或默认取主配置同目录；
+  `[[targets]]` 配 `source = secure-access-units | ztna-asset-model`、`kind`、`snapshot_base_url`、`token`）；
+  定时间隔 `interval_secs`（默认 300，启动即先跑一轮）按 `[evidence].allowed_tenants` 逐客户导出 atlas 数据并推送到
+  `PUT <snapshot_base_url>/api/v1/open/atlas/snapshots/{kind}?tenant=<cust_id>`。
+- 每轮结果落盘到 `distribution-history.json`（最多保留 100 轮），新增手动触发 `POST /api/distribution/run`
+  与历史查询 `GET /api/distribution/history`（目标概览不回显 token）。
+- 新增 `distribution.example.toml` 与 README 配置/接口说明。
+
 ## 0.11.0 · 2026-12-17
 
 - **新增内网关注会话代理** `GET /api/flows/internal`：拆 `tenant` 后透传证据服务

@@ -74,12 +74,17 @@ async fn main() -> anyhow::Result<()> {
         }
     );
 
+    let distributor = Arc::new(wist_field_api::distribution::DistributionService::load(
+        &config,
+    ));
     let state = AppState {
         config: Arc::new(config.clone()),
         evidence: Arc::new(evidence),
         http,
         credentials,
+        distributor,
     };
+    wist_field_api::distribution::spawn(state.clone());
     let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind(&config.server.listen_addr)

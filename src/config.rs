@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 const SEC_FILE_ENV: &str = "WIST_FIELD_SEC_FILE";
 const CONFIG_ENV: &str = "WIST_FIELD_CONFIG";
+const DIST_CONFIG_ENV: &str = "WIST_FIELD_DISTRIBUTION_CONFIG";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -26,6 +27,8 @@ pub struct Config {
     pub atlas: Option<AtlasConfig>,
     pub metrics: Option<MetricsConfig>,
     pub integration: IntegrationConfig,
+    /// 数据分发：把本栈数据按客户推送到中心快照端点。`targets` 空 = 未启用。
+    pub distribution: DistributionConfig,
     /// 业务层：主机集合 → 命名的逻辑单元。空 = 还没做归属记账。
     pub business: Vec<BusinessUnit>,
 }
@@ -147,6 +150,65 @@ pub struct MetricsConfig {
     pub write_url: Option<String>,
 }
 
+/// 数据分发：定时把本栈数据（如安全访问单元导出）按客户推送到中心。
+#[derive(Debug, Clone)]
+pub struct DistributionConfig {
+    /// 分发周期（秒）；默认 300。
+    pub interval_secs: u64,
+    /// 分发历史落盘路径；`None` = 只保留在内存。
+    pub history_path: Option<PathBuf>,
+    pub targets: Vec<DistributionTarget>,
+}
+
+impl Default for DistributionConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: 300,
+            history_path: None,
+            targets: Vec::new(),
+        }
+    }
+}
+
+/// 一条分发目标：数据源 → 中心快照 kind。
+#[derive(Debug, Clone)]
+pub struct DistributionTarget {
+    pub id: String,
+    pub source: DistributionSource,
+    /// 中心快照 kind（写入 `/api/v1/open/atlas/snapshots/{kind}`）。
+    pub kind: String,
+    /// 中心平台服务面基地址（不含 `/api/v1/...`），如 `http://center:3105`。
+    pub snapshot_base_url: String,
+    /// 中心 admin / api 角色 Bearer 令牌。
+    pub token: String,
+}
+
+/// 可分发数据源（闭集：避免自由 URL 把 BFF 变成任意代理）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistributionSource {
+    /// atlas 安全访问单元全量导出：`GET /api/secure-access-units/export`。
+    SecureAccessUnits,
+    /// atlas ZTNA 资产模型快照：`GET /api/export/ztna/asset-model`。
+    ZtnaAssetModel,
+}
+
+impl DistributionSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SecureAccessUnits => "secure-access-units",
+            Self::ZtnaAssetModel => "ztna-asset-model",
+        }
+    }
+
+    /// atlas 上的导出路径（`tenant` 由调用方追加）。
+    pub fn atlas_path(self) -> &'static str {
+        match self {
+            Self::SecureAccessUnits => "/api/secure-access-units/export",
+            Self::ZtnaAssetModel => "/api/export/ztna/asset-model",
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
         let path = match path {
@@ -161,8 +223,62 @@ impl Config {
         let raw: RawConfig =
             toml::from_str(&raw).with_context(|| format!("parse config {}", path.display()))?;
         let env = secret_dict()?;
-        raw.resolve(&env)
+        let mut config = raw.resolve(&env)?;
+        config.distribution = load_distribution_config(
+            &path,
+            config.atlas.as_ref(),
+            config.credentials.as_ref(),
+            &env,
+        )?;
+        Ok(config)
     }
+}
+
+/// 读取独立的分发配置文件：`WIST_FIELD_DISTRIBUTION_CONFIG` 显式指定，
+/// 否则默认取主配置同目录的 `distribution.toml`；文件不存在 = 不启用分发。
+fn load_distribution_config(
+    main_config_path: &Path,
+    atlas: Option<&AtlasConfig>,
+    credentials: Option<&CredentialsConfig>,
+    env: &EnvDict,
+) -> anyhow::Result<DistributionConfig> {
+    let (path, explicit) = match std::env::var_os(DIST_CONFIG_ENV).filter(|value| !value.is_empty())
+    {
+        Some(value) => (PathBuf::from(value), true),
+        None => {
+            let dir = main_config_path.parent().unwrap_or_else(|| Path::new(""));
+            (dir.join("distribution.toml"), false)
+        }
+    };
+    if !path.exists() {
+        if explicit {
+            bail!(
+                "distribution config file not found: {} ({DIST_CONFIG_ENV})",
+                path.display()
+            );
+        }
+        return Ok(DistributionConfig {
+            history_path: default_history_path(credentials),
+            ..DistributionConfig::default()
+        });
+    }
+    let raw = fs_read_to_string(&path)?;
+    let raw: RawDistribution = toml::from_str(&raw)
+        .with_context(|| format!("parse distribution config {}", path.display()))?;
+    resolve_distribution(raw, atlas, credentials, env)
+}
+
+fn fs_read_to_string(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))
+}
+
+fn default_history_path(credentials: Option<&CredentialsConfig>) -> Option<PathBuf> {
+    credentials.and_then(|credentials| {
+        credentials
+            .store_path
+            .parent()
+            .map(|parent| parent.join("distribution-history.json"))
+    })
 }
 
 fn expand(env: &EnvDict, value: &str) -> anyhow::Result<String> {
@@ -228,6 +344,39 @@ struct RawConfig {
     integration: RawIntegration,
     #[serde(default)]
     business: RawBusiness,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDistribution {
+    #[serde(default = "default_distribution_interval")]
+    interval_secs: u64,
+    #[serde(default)]
+    history_path: String,
+    #[serde(default)]
+    targets: Vec<RawDistributionTarget>,
+}
+
+impl Default for RawDistribution {
+    fn default() -> Self {
+        Self {
+            interval_secs: default_distribution_interval(),
+            history_path: String::new(),
+            targets: Vec::new(),
+        }
+    }
+}
+
+fn default_distribution_interval() -> u64 {
+    300
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDistributionTarget {
+    id: String,
+    source: String,
+    kind: String,
+    snapshot_base_url: String,
+    token: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -443,6 +592,50 @@ impl RawConfig {
             );
         }
 
+        let credentials = match self.credentials {
+            Some(raw) => {
+                if raw.file.trim().is_empty() {
+                    bail!("credentials.file must point at the cred.toml from the join command");
+                }
+                if raw.required_roles.is_empty() {
+                    bail!("credentials.required_roles must list at least one role");
+                }
+                Some(CredentialsConfig {
+                    file: expand(env, &raw.file)?.into(),
+                    listen_addr: expand(env, &raw.listen_addr)?,
+                    store_path: expand(env, &raw.store_path)?.into(),
+                    required_roles: raw.required_roles,
+                })
+            }
+            None => None,
+        };
+        let atlas = match self.atlas {
+            Some(atlas) => {
+                let mut write_roles = Vec::new();
+                for role in &atlas.write_roles {
+                    let role = expand(env, role)?.trim().to_string();
+                    if !role.is_empty() {
+                        write_roles.push(role);
+                    }
+                }
+                Some(AtlasConfig {
+                    base_url: expand(env, &atlas.base_url)?,
+                    write_roles,
+                    auth_token: if atlas.auth_token.trim().is_empty() {
+                        None
+                    } else {
+                        Some(expand(env, &atlas.auth_token)?)
+                    },
+                    sink_url: if atlas.sink_url.trim().is_empty() {
+                        None
+                    } else {
+                        Some(expand(env, &atlas.sink_url)?)
+                    },
+                })
+            }
+            None => None,
+        };
+        let default_history_path = default_history_path(credentials.as_ref());
         Ok(Config {
             server: ServerConfig {
                 listen_addr: self.server.listen_addr,
@@ -452,23 +645,7 @@ impl RawConfig {
                 operator_header: self.auth.operator_header,
                 require_tenant_scope: self.auth.require_tenant_scope,
             },
-            credentials: match self.credentials {
-                Some(raw) => {
-                    if raw.file.trim().is_empty() {
-                        bail!("credentials.file must point at the cred.toml from the join command");
-                    }
-                    if raw.required_roles.is_empty() {
-                        bail!("credentials.required_roles must list at least one role");
-                    }
-                    Some(CredentialsConfig {
-                        file: expand(env, &raw.file)?.into(),
-                        listen_addr: expand(env, &raw.listen_addr)?,
-                        store_path: expand(env, &raw.store_path)?.into(),
-                        required_roles: raw.required_roles,
-                    })
-                }
-                None => None,
-            },
+            credentials,
             evidence: EvidenceConfig {
                 base_url: expand(env, &self.evidence.base_url)?,
                 // 租户要能写 `${EVIDENCE_TENANT}`：以前没走 expand，模板只能写字面量。
@@ -493,32 +670,7 @@ impl RawConfig {
                 max_sensitivity: expires,
                 timeout_secs: self.evidence.timeout_secs,
             },
-            atlas: match self.atlas {
-                Some(atlas) => {
-                    let mut write_roles = Vec::new();
-                    for role in &atlas.write_roles {
-                        let role = expand(env, role)?.trim().to_string();
-                        if !role.is_empty() {
-                            write_roles.push(role);
-                        }
-                    }
-                    Some(AtlasConfig {
-                        base_url: expand(env, &atlas.base_url)?,
-                        write_roles,
-                        auth_token: if atlas.auth_token.trim().is_empty() {
-                            None
-                        } else {
-                            Some(expand(env, &atlas.auth_token)?)
-                        },
-                        sink_url: if atlas.sink_url.trim().is_empty() {
-                            None
-                        } else {
-                            Some(expand(env, &atlas.sink_url)?)
-                        },
-                    })
-                }
-                None => None,
-            },
+            atlas,
             metrics: match self.metrics {
                 Some(metrics) if !metrics.base_url.trim().is_empty() => Some(MetricsConfig {
                     base_url: expand(env, &metrics.base_url)?,
@@ -543,9 +695,93 @@ impl RawConfig {
                 },
                 allowed_kinds: self.integration.allowed_kinds,
             },
+            distribution: DistributionConfig {
+                history_path: default_history_path,
+                ..DistributionConfig::default()
+            },
             business: resolve_business(self.business)?,
         })
     }
+}
+
+fn resolve_distribution(
+    raw: RawDistribution,
+    atlas: Option<&AtlasConfig>,
+    credentials: Option<&CredentialsConfig>,
+    env: &EnvDict,
+) -> anyhow::Result<DistributionConfig> {
+    if raw.interval_secs == 0 {
+        bail!("distribution.interval_secs must be > 0");
+    }
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut targets = Vec::with_capacity(raw.targets.len());
+    for target in raw.targets {
+        let id = expand(env, &target.id)?.trim().to_string();
+        if id.is_empty() {
+            bail!("distribution.targets[].id must not be empty");
+        }
+        if !ids.insert(id.clone()) {
+            bail!("duplicate distribution target id {id:?}");
+        }
+        let source = match expand(env, &target.source)?.trim() {
+            "secure-access-units" => DistributionSource::SecureAccessUnits,
+            "ztna-asset-model" => DistributionSource::ZtnaAssetModel,
+            other => bail!(
+                "distribution.targets[{id:?}].source must be secure-access-units|ztna-asset-model, got {other:?}"
+            ),
+        };
+        let kind = expand(env, &target.kind)?.trim().to_string();
+        if !is_snapshot_kind(&kind) {
+            bail!(
+                "distribution.targets[{id:?}].kind must be 1..=64 ascii letters/digits/./_/- and must not start with a dot"
+            );
+        }
+        let snapshot_base_url = expand(env, &target.snapshot_base_url)?
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if !(snapshot_base_url.starts_with("http://") || snapshot_base_url.starts_with("https://"))
+        {
+            bail!(
+                "distribution.targets[{id:?}].snapshot_base_url must start with http:// or https://"
+            );
+        }
+        let token = expand(env, &target.token)?.trim().to_string();
+        if token.is_empty() {
+            bail!("distribution.targets[{id:?}].token must not be empty");
+        }
+        if atlas.is_none_or(|atlas| atlas.base_url.trim().is_empty()) {
+            bail!("distribution target {id:?} requires [atlas].base_url");
+        }
+        targets.push(DistributionTarget {
+            id,
+            source,
+            kind,
+            snapshot_base_url,
+            token,
+        });
+    }
+    let history_path = if raw.history_path.trim().is_empty() {
+        // 默认跟凭据状态表放同一目录（栈里是 /var/lib/wist-field-api）；
+        // ingress 模式没有凭据状态时可用 `distribution.toml` 的 `history_path` 显式指定。
+        default_history_path(credentials)
+    } else {
+        Some(PathBuf::from(expand(env, &raw.history_path)?))
+    };
+    Ok(DistributionConfig {
+        interval_secs: raw.interval_secs,
+        history_path,
+        targets,
+    })
+}
+
+fn is_snapshot_kind(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('.')
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
 }
 
 fn resolve_business(raw: RawBusiness) -> anyhow::Result<Vec<BusinessUnit>> {
@@ -741,6 +977,216 @@ mod tests {
                 .to_string()
                 .contains("unresolved environment variable")
         );
+    }
+
+    fn atlas_for_distribution() -> AtlasConfig {
+        AtlasConfig {
+            base_url: "http://atlas:8080".to_string(),
+            write_roles: Vec::new(),
+            auth_token: None,
+            sink_url: None,
+        }
+    }
+
+    fn distribution_config(raw: &str) -> anyhow::Result<DistributionConfig> {
+        let raw: RawDistribution = toml::from_str(raw)?;
+        let atlas = atlas_for_distribution();
+        resolve_distribution(raw, Some(&atlas), None, &EnvDict::new())
+    }
+
+    #[test]
+    fn distribution_file_parses_targets_and_defaults_interval() {
+        let config = distribution_config(
+            r#"
+            [[targets]]
+            id = "center"
+            source = "secure-access-units"
+            kind = "secure-access-units"
+            snapshot_base_url = "http://center:3105/"
+            token = "center-token"
+            "#,
+        )
+        .expect("distribution target should parse");
+        assert_eq!(config.interval_secs, 300);
+        let target = &config.targets[0];
+        assert_eq!(target.id, "center");
+        assert_eq!(target.source, DistributionSource::SecureAccessUnits);
+        assert_eq!(target.kind, "secure-access-units");
+        assert_eq!(target.snapshot_base_url, "http://center:3105");
+        assert_eq!(target.token, "center-token");
+        assert!(config.history_path.is_none());
+    }
+
+    #[test]
+    fn distribution_history_path_defaults_next_to_credentials_store() {
+        let raw: RawDistribution = toml::from_str(
+            r#"
+            interval_secs = 60
+            [[targets]]
+            id = "center"
+            source = "secure-access-units"
+            kind = "secure-access-units"
+            snapshot_base_url = "http://center:3105"
+            token = "tok"
+            "#,
+        )
+        .expect("distribution toml");
+        let atlas = atlas_for_distribution();
+        let credentials = CredentialsConfig {
+            file: "/etc/wist-field-api/cred/cred.toml".into(),
+            listen_addr: "0.0.0.0:3103".to_string(),
+            store_path: "/var/lib/wist-field-api/credentials.json".into(),
+            required_roles: vec!["read".to_string()],
+        };
+        let config = resolve_distribution(raw, Some(&atlas), Some(&credentials), &EnvDict::new())
+            .expect("distribution should derive history path");
+        assert_eq!(config.interval_secs, 60);
+        assert_eq!(
+            config.history_path,
+            Some(PathBuf::from(
+                "/var/lib/wist-field-api/distribution-history.json"
+            ))
+        );
+    }
+
+    #[test]
+    fn distribution_file_is_optional_and_loaded_next_to_main_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-field-api-dist-config-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let main_path = dir.join("field-api.toml");
+        std::fs::write(
+            &main_path,
+            "[evidence]\nbase_url = \"http://x\"\ntenant = \"t-001\"\n",
+        )
+        .expect("main config");
+        let atlas = atlas_for_distribution();
+        // 缺文件 = 不启用，不报错。
+        let absent = load_distribution_config(&main_path, Some(&atlas), None, &EnvDict::new())
+            .expect("missing distribution file is optional");
+        assert_eq!(absent.interval_secs, 300);
+        assert!(absent.targets.is_empty());
+
+        std::fs::write(
+            dir.join("distribution.toml"),
+            r#"
+            interval_secs = 60
+            [[targets]]
+            id = "center"
+            source = "ztna-asset-model"
+            kind = "ztna-asset-model"
+            snapshot_base_url = "http://center:3105"
+            token = "tok"
+            "#,
+        )
+        .expect("distribution config");
+        let loaded = load_distribution_config(&main_path, Some(&atlas), None, &EnvDict::new())
+            .expect("distribution file should load");
+        assert_eq!(loaded.interval_secs, 60);
+        assert_eq!(loaded.targets[0].source, DistributionSource::ZtnaAssetModel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distribution_target_requires_atlas_and_rejects_illegal_shapes() {
+        let raw: RawDistribution = toml::from_str(
+            r#"
+            [[targets]]
+            id = "center"
+            source = "secure-access-units"
+            kind = "secure-access-units"
+            snapshot_base_url = "http://center:3105"
+            token = "tok"
+            "#,
+        )
+        .expect("distribution toml");
+        let missing_atlas = resolve_distribution(raw, None, None, &EnvDict::new())
+            .expect_err("distribution needs atlas");
+        assert!(
+            missing_atlas
+                .to_string()
+                .contains("requires [atlas].base_url")
+        );
+
+        let duplicate = distribution_config(
+            r#"
+            [[targets]]
+            id = "same"
+            source = "secure-access-units"
+            kind = "secure-access-units"
+            snapshot_base_url = "http://center:3105"
+            token = "tok"
+            [[targets]]
+            id = "same"
+            source = "ztna-asset-model"
+            kind = "ztna-asset-model"
+            snapshot_base_url = "http://center:3105"
+            token = "tok"
+            "#,
+        )
+        .expect_err("duplicate id must fail");
+        assert!(
+            duplicate
+                .to_string()
+                .contains("duplicate distribution target id")
+        );
+
+        for (needle, targets) in [
+            (
+                "source must be",
+                r#"
+                [[targets]]
+                id = "a"
+                source = "free-url"
+                kind = "x"
+                snapshot_base_url = "http://center:3105"
+                token = "tok"
+                "#,
+            ),
+            (
+                "kind must be",
+                r#"
+                [[targets]]
+                id = "a"
+                source = "secure-access-units"
+                kind = "../bad"
+                snapshot_base_url = "http://center:3105"
+                token = "tok"
+                "#,
+            ),
+            (
+                "snapshot_base_url must start",
+                r#"
+                [[targets]]
+                id = "a"
+                source = "secure-access-units"
+                kind = "x"
+                snapshot_base_url = "center:3105"
+                token = "tok"
+                "#,
+            ),
+            (
+                "token must not be empty",
+                r#"
+                [[targets]]
+                id = "a"
+                source = "secure-access-units"
+                kind = "x"
+                snapshot_base_url = "http://center:3105"
+                token = " "
+                "#,
+            ),
+        ] {
+            let error = distribution_config(targets).expect_err(needle);
+            assert!(
+                error.to_string().contains(needle),
+                "expected {needle:?}: {error}"
+            );
+        }
     }
 
     #[test]

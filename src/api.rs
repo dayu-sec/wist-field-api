@@ -34,8 +34,10 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub evidence: Arc<EvidenceClient>,
     pub http: reqwest::Client,
-    /// `auth.mode = "cred"` 时存在；`ingress` 时 `None`。
+    /// `auth.mode = "cred"` 时存在；`ingress` 时 `None`.
     pub credentials: Option<Arc<crate::credentials::CredentialRuntime>>,
+    /// 数据分发：保存历史记录 + 串行化每一轮推送。
+    pub distributor: Arc<crate::distribution::DistributionService>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -57,6 +59,9 @@ pub fn router(state: AppState) -> Router {
         // 会话：这次能看哪些客户。前端用它决定“要不要显示客户选择器”。
         // **不返回默认客户**：不在前端猜一个默认值（那类退化是看错客户的来源）。
         .route("/api/session", get(session))
+        // 数据分发：历史记录 + 手动触发一轮（定时任务由启动时的 distribution loop 跑）。
+        .route("/api/distribution/history", get(distribution_history))
+        .route("/api/distribution/run", post(run_distribution))
         // 运行指标：读计算区自己那份 VictoriaMetrics（数据面镜像写进来的）。
         // 概览只读，不做跨栈聚合。
         .route("/api/metrics", get(metrics::overview))
@@ -781,6 +786,64 @@ fn customer_manifest(state: &AppState) -> serde_json::Value {
         "mode": if tenants.len() > 1 { "multi" } else { "single" },
         "ids": tenants,
     })
+}
+
+/// `GET /api/distribution/history`：分发配置概览（不含 token）+ 历史记录。
+async fn distribution_history(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authorize_principal(&state, &headers) {
+        return *response;
+    }
+    let targets: Vec<serde_json::Value> = state
+        .config
+        .distribution
+        .targets
+        .iter()
+        .map(|target| {
+            json!({
+                "id": target.id,
+                "source": target.source.as_str(),
+                "kind": target.kind,
+                "snapshot_base_url": target.snapshot_base_url,
+            })
+        })
+        .collect();
+    Json(json!({
+        "configured": !state.config.distribution.targets.is_empty(),
+        "interval_secs": state.config.distribution.interval_secs,
+        "targets": targets,
+        "records": state.distributor.records(),
+    }))
+    .into_response()
+}
+
+/// `POST /api/distribution/run`：手动跑一轮数据分发（不改变配置），并写入历史。
+async fn run_distribution(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let principal = match authorize_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(response) => return *response,
+    };
+    if state.config.distribution.targets.is_empty() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "distribution_not_configured",
+            "no [[distribution.targets]] configured",
+        );
+    }
+    log::info!(
+        "event=DistributionManualRun subject={} targets={}",
+        principal.subject,
+        state.config.distribution.targets.len()
+    );
+    let record = state
+        .distributor
+        .run_cycle(&state, "manual", Some(&principal.subject))
+        .await;
+    let status = if record.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (status, Json(json!({ "record": record }))).into_response()
 }
 
 /// `GET /api/session`：把调用方能选的客户如实告诉前端。
@@ -1992,7 +2055,7 @@ fn valid_evidence_key(raw: &str) -> Option<&str> {
 ///
 /// 为什么不用现成 crate：只需要编码一个短字符串，引入依赖不值当；
 /// 不编码的话客户号里一旦有 `&` / `=` / 空格，拼出来的 URL 就变味了。
-fn urlencode_component(value: &str) -> String {
+pub(crate) fn urlencode_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {

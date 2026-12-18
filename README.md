@@ -74,6 +74,16 @@ GET  /api/metrics
 GET  /api/metrics/agents/{agent_id}/history?window_seconds=&step_seconds=
      → { agent_id, window_seconds, step_seconds, labels, series: [{ metric, title, unit, points }] }
      窗口 5m–24h、步长 10–900s（越界自动夹紧）；单位已在 BFF 换算成 percent / milliseconds / bytes。
+
+GET  /api/distribution/history
+     → { configured, interval_secs, targets: [{ id, source, kind, snapshot_base_url }],
+         records: [{ id, started_at_ms, finished_at_ms, trigger, subject, ok,
+                     results: [{ target, source, kind, tenant, ok, detail }] }] }
+     分发目标概览（不回显 token）+ 最近 100 轮历史（新 → 旧）。
+
+POST /api/distribution/run
+     → { record: DistributionRunRecord }
+     手动跑一轮数据分发（配置见下）并写入历史；任一目标失败时整体 502，record 仍完整返回。
 ```
 
 `sources` 是「这个域接没接上」；`interfaces` 是「这条接口此刻通不通」——逐条探活
@@ -85,6 +95,40 @@ GET  /api/metrics/agents/{agent_id}/history?window_seconds=&step_seconds=
 页面优先用它加载整页；`/api/api-self-check` 是主动验证——用请求体里的令牌（或当前调用方
 的令牌）在本机回环调固定几条接口，证明「鉴权 + 路由 + 上游」这一整条是通的，
 不改变任何业务数据。控制台页面因此可以直接“填一把令牌，点一下验证”。
+
+## 数据分发
+
+把本栈算出来的数据按客户推送到中心快照端点（如安全访问单元导出）：
+
+```text
+atlas GET /api/secure-access-units/export?tenant=<cust_id>
+  └─► PUT <snapshot_base_url>/api/v1/open/atlas/snapshots/<kind>?tenant=<cust_id>
+```
+
+分发目标在**独立配置文件** `distribution.toml` 中配置：
+
+- 路径：`WIST_FIELD_DISTRIBUTION_CONFIG` 显式指定；否则默认取主配置同目录的 `distribution.toml`；
+- 文件不存在 = 不启用分发；示例见 [`distribution.example.toml`](distribution.example.toml)。
+
+```toml
+# distribution.toml
+interval_secs = 300
+
+[[targets]]
+id                = "center-secure-access"
+source            = "secure-access-units"   # 或 ztna-asset-model
+kind              = "secure-access-units"
+snapshot_base_url = "https://center.internal:3105"
+token             = "${SEC_CENTER_API_TOKEN}"
+```
+
+- `source` 是闭集：`secure-access-units` 读 atlas `/api/secure-access-units/export`，
+  `ztna-asset-model` 读 atlas `/api/export/ztna/asset-model`；
+- 租户取自 `[evidence].allowed_tenants`（单客户站点取 `default_tenant`），每个客户各推一份；
+- 启动时立即跑一轮，之后按 `interval_secs`（默认 300）周期执行；`POST /api/distribution/run` 可手动触发；
+- 每轮结果写入历史（默认跟凭据状态表同目录的 `distribution-history.json`，可用 `distribution.toml` 的 `history_path` 覆盖）；
+  `GET /api/distribution/history` 供 `field-web` 的「数据分发」页展示；
+- 目标必须配 `[atlas].base_url`、非空 `token`，`kind` 只允许单层路径段；不配 `targets` 则不启用。
 
 ## 三条纪律
 

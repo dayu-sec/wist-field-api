@@ -4,6 +4,7 @@
 pub mod api;
 pub mod config;
 pub mod credentials;
+pub mod distribution;
 pub mod metrics;
 pub mod openapi;
 pub mod upstream;

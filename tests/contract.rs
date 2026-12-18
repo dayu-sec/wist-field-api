@@ -3,7 +3,7 @@
 //! 上游是**进程内真 HTTP**（同一个 axum），不 mock：要验的正是"头有没有真的带上"。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
@@ -16,8 +16,8 @@ use tower::ServiceExt;
 
 use wist_field_api::api::{self, AppState};
 use wist_field_api::config::{
-    AtlasConfig, AuthConfig, AuthMode, Config, EvidenceConfig, IntegrationConfig, MetricsConfig,
-    ServerConfig,
+    AtlasConfig, AuthConfig, AuthMode, Config, DistributionConfig, DistributionSource,
+    DistributionTarget, EvidenceConfig, IntegrationConfig, MetricsConfig, ServerConfig,
 };
 use wist_field_api::upstream::EvidenceClient;
 
@@ -47,12 +47,16 @@ fn config(base_url: String, mode: AuthMode) -> Config {
             sink_health_url: None,
             allowed_kinds: vec!["investigation_report".to_string()],
         },
+        distribution: DistributionConfig::default(),
         business: Vec::new(),
     }
 }
 
 fn state(config: Config) -> AppState {
     let evidence = EvidenceClient::new(&config.evidence).expect("evidence client");
+    let distributor = Arc::new(wist_field_api::distribution::DistributionService::load(
+        &config,
+    ));
     // 与生产一致：探活 / 自检打回环，不能吃 `HTTP_PROXY`。
     let http = reqwest::Client::builder()
         .no_proxy()
@@ -63,6 +67,7 @@ fn state(config: Config) -> AppState {
         evidence: Arc::new(evidence),
         http,
         credentials: None,
+        distributor,
     }
 }
 
@@ -2126,6 +2131,243 @@ roles = [{known_roles}]
     let mut app_state = state(cfg);
     app_state.credentials = Some(Arc::new(runtime));
     (api::router(app_state), dir)
+}
+
+// ── 数据分发：定时 / 手动把 atlas 导出推送到中心快照 ─────────────────────
+
+#[derive(Clone)]
+struct DistCapture(Arc<Mutex<Vec<Value>>>);
+
+async fn dist_source_get(
+    axum::extract::State(cap): axum::extract::State<DistCapture>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> axum::Json<Value> {
+    cap.0.lock().unwrap().push(json!({
+        "side": "atlas",
+        "path": uri.path(),
+        "query": query,
+        "auth": headers.get("authorization").and_then(|v| v.to_str().ok()),
+    }));
+    axum::Json(json!({
+        "status": "ok",
+        "data": { "units": [{ "id": "u1", "name": "prod", "state": "active", "addrs": ["10.0.0.1"] }] }
+    }))
+}
+
+async fn dist_center_put(
+    axum::extract::State(cap): axum::extract::State<DistCapture>,
+    Path(kind): Path<String>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    body: axum::body::Bytes,
+) -> axum::Json<Value> {
+    cap.0.lock().unwrap().push(json!({
+        "side": "center",
+        "kind": kind,
+        "query": query,
+        "auth": headers.get("authorization").and_then(|v| v.to_str().ok()),
+        "content_type": headers.get("content-type").and_then(|v| v.to_str().ok()),
+        "body": String::from_utf8_lossy(&body),
+    }));
+    axum::Json(json!({ "changed": true }))
+}
+
+async fn spawn_one(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let address = listener.local_addr().expect("stub addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}")
+}
+
+async fn spawn_distribution_stubs() -> (String, String, Arc<Mutex<Vec<Value>>>) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let atlas = Router::new()
+        .route("/api/secure-access-units/export", get(dist_source_get))
+        .route("/api/export/ztna/asset-model", get(dist_source_get))
+        .with_state(DistCapture(captured.clone()));
+    let center = Router::new()
+        .route(
+            "/api/v1/open/atlas/snapshots/{kind}",
+            axum::routing::put(dist_center_put),
+        )
+        .with_state(DistCapture(captured.clone()));
+    let atlas_base = spawn_one(atlas).await;
+    let center_base = spawn_one(center).await;
+    (atlas_base, center_base, captured)
+}
+
+#[tokio::test]
+async fn distribution_run_pushes_atlas_exports_to_center_snapshots() {
+    let (atlas_base, center_base, captured) = spawn_distribution_stubs().await;
+    let mut cfg = config_with_tenants(atlas_base.clone(), AuthMode::Ingress, None, &["c-a", "c-b"]);
+    cfg.atlas = Some(AtlasConfig {
+        base_url: atlas_base,
+        write_roles: Vec::new(),
+        auth_token: Some("atlas-secret".to_string()),
+        sink_url: None,
+    });
+    let history_dir = std::env::temp_dir().join(format!(
+        "wist-field-api-distribution-{}-{}",
+        std::process::id(),
+        line!()
+    ));
+    let history_path = history_dir.join("distribution-history.json");
+    let _ = std::fs::remove_dir_all(&history_dir);
+    cfg.distribution = DistributionConfig {
+        interval_secs: 300,
+        history_path: Some(history_path.clone()),
+        targets: vec![
+            DistributionTarget {
+                id: "center-sau".to_string(),
+                source: DistributionSource::SecureAccessUnits,
+                kind: "secure-access-units".to_string(),
+                snapshot_base_url: format!("{center_base}/"),
+                token: "center-secret".to_string(),
+            },
+            DistributionTarget {
+                id: "center-ztna".to_string(),
+                source: DistributionSource::ZtnaAssetModel,
+                kind: "ztna-asset-model".to_string(),
+                snapshot_base_url: center_base.clone(),
+                token: "center-secret".to_string(),
+            },
+        ],
+    };
+    let app = api::router(state(cfg));
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/distribution/run")
+            .header("x-console-operator", "zhangsan")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let record = &body["record"];
+    assert_eq!(record["trigger"], "manual", "{body}");
+    assert_eq!(record["subject"], "zhangsan", "{body}");
+    assert_eq!(record["ok"], true, "{body}");
+    let results = record["results"].as_array().expect("results");
+    assert_eq!(results.len(), 4, "{body}");
+    assert!(results.iter().all(|result| result["ok"] == true), "{body}");
+
+    // 历史可查 + 落盘；配置概览不回显 token。
+    let (status, history) = call(&app, operator_get("/api/distribution/history")).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["configured"], true);
+    assert_eq!(history["interval_secs"], 300);
+    assert_eq!(history["records"].as_array().expect("records").len(), 1);
+    assert_eq!(history["records"][0]["trigger"], "manual");
+    assert_eq!(
+        history["records"][0]["results"].as_array().unwrap().len(),
+        4
+    );
+    assert!(
+        history["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|target| target.get("token").is_none()),
+        "{history}"
+    );
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&history_path).expect("history file"))
+            .expect("history json");
+    assert_eq!(persisted["records"].as_array().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&history_dir);
+
+    let events = captured.lock().unwrap().clone();
+    assert_eq!(events.len(), 8, "4 source GETs + 4 center PUTs");
+    let atlas_gets: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["side"] == "atlas")
+        .collect();
+    let center_puts: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["side"] == "center")
+        .collect();
+    assert_eq!(atlas_gets.len(), 4);
+    assert_eq!(center_puts.len(), 4);
+    assert!(
+        atlas_gets
+            .iter()
+            .all(|event| event["auth"] == "Bearer atlas-secret"),
+        "{atlas_gets:?}"
+    );
+    assert!(
+        atlas_gets
+            .iter()
+            .any(|event| event["path"] == "/api/secure-access-units/export")
+    );
+    assert!(
+        atlas_gets
+            .iter()
+            .any(|event| event["path"] == "/api/export/ztna/asset-model")
+    );
+    for tenant in ["c-a", "c-b"] {
+        assert!(
+            atlas_gets
+                .iter()
+                .any(|event| event["query"] == format!("tenant={tenant}"))
+        );
+        assert!(
+            center_puts
+                .iter()
+                .any(|event| event["query"] == format!("tenant={tenant}"))
+        );
+    }
+    for put in &center_puts {
+        assert_eq!(put["auth"], "Bearer center-secret");
+        assert_eq!(put["content_type"], "application/json");
+        assert!(
+            put["body"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("\"units\""),
+            "{put}"
+        );
+    }
+    assert!(
+        center_puts
+            .iter()
+            .any(|event| event["kind"] == "secure-access-units")
+    );
+    assert!(
+        center_puts
+            .iter()
+            .any(|event| event["kind"] == "ztna-asset-model")
+    );
+}
+
+#[tokio::test]
+async fn distribution_run_without_targets_is_404() {
+    let base = spawn_stub().await;
+    let app = api::router(state(config(base, AuthMode::Ingress)));
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/distribution/run")
+            .header("x-console-operator", "zhangsan")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "distribution_not_configured");
+
+    let (status, history) = call(&app, operator_get("/api/distribution/history")).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["configured"], false);
+    assert_eq!(history["records"].as_array().unwrap().len(), 0);
 }
 
 fn bearer_get(uri: &str, token: &str) -> Request<Body> {

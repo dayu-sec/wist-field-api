@@ -1,0 +1,24 @@
+# wist-field-api 数据分发配置示例（独立文件）
+#
+# 文件路径：
+#   - `WIST_FIELD_DISTRIBUTION_CONFIG` 显式指定；或
+#   - 默认取主配置（field-api.toml）同目录的 `distribution.toml`。
+# 文件不存在 = 不启用分发。
+#
+# 分发时租户取自主配置 `[evidence].allowed_tenants`（单客户站点取 `default_tenant`），
+# 逐个客户调用 atlas 导出并推送到：
+#   PUT <snapshot_base_url>/api/v1/open/atlas/snapshots/{kind}?tenant=<cust_id>
+
+interval_secs = 300
+# 默认跟凭据状态表同目录（/var/lib/wist-field-api/distribution-history.json），可覆盖：
+# history_path = "/var/lib/wist-field-api/distribution-history.json"
+
+[[targets]]
+id = "center-secure-access"
+# 闭集：secure-access-units（atlas /api/secure-access-units/export）
+#       ztna-asset-model（atlas /api/export/ztna/asset-model）
+source = "secure-access-units"
+kind = "secure-access-units"
+snapshot_base_url = "https://center.internal:3105"
+# 中心 admin / api 角色 Bearer 令牌；只写 ${SEC_...}
+token = "${SEC_CENTER_API_TOKEN}"
