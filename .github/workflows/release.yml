@@ -57,9 +57,7 @@ jobs:
   #   之前用 `platforms: linux/amd64,linux/arm64` 一次构建时，arm64 那一段在 amd64 runner
   #   上模拟执行，镜像里的 `apt-get` 要跑 8–10 分钟（实测整个 `Build and push` 33 分钟）。
   #
-  #   **本工作流只推 ghcr**：TCR 在腾讯云，从 GitHub runner 上传经常要 8~10 分钟，
-  #   把它留在这里会把「tag → 可用镜像」拖长一个数量级。TCR 同步在 `release-tcr.yml`
-  #   里独立跑（同一个 tag 触发，单独一个 run，失败可以单独重跑，不阻塞发版）。
+  #   **本工作流只推 ghcr**。
   docker-amd64:
     name: Docker image (linux/amd64)
     needs: [build-binaries]
@@ -265,5 +263,3 @@ jobs:
           files: artifacts/*.tar.gz
 
 # 本工作流只出 ghcr 镜像 + GitHub Release 资产（约 2 分钟）。
-# TCR 是可选镜像源（国内站点用），由 `release-tcr.yml` 在同一 tag 上独立跑：
-# 它慢（跨境上传 8~10 分钟）、可能因网络抖动失败，但这些都不该拖住发版。
