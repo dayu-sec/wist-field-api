@@ -58,6 +58,9 @@ struct InitSection {
     ca_file: Option<String>,
     #[serde(default)]
     insecure_tls: Option<Boolish>,
+    /// 可选：固定的 cred 入口证书 SHA-256（64 hex）；配置后初始化时校验，不匹配不落盘。
+    #[serde(default)]
+    expected_cred_cert_sha256: Option<String>,
 }
 
 /// 本机在 cred 眼里的收数地址（**部署事实**，由栈渲染，不由命令行给）。
@@ -156,6 +159,13 @@ impl std::fmt::Debug for CredentialRuntime {
 }
 
 impl CredentialRuntime {
+    /// trust bundle 热更新订阅（`None` = 未启用，或 peer 尚未配置存储）。
+    pub fn trust_bundle_rx(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<Arc<wist_auth::trust_bundle::TrustBundle>>> {
+        self.peer.subscribe_trust_bundle()
+    }
+
     /// 校验一次 bearer token：`Ok` 带主体与角色，`Err` 带对外错误码。
     pub fn verify(&self, token: &str) -> Result<Caller, VerifyError> {
         let credential = match self.peer.verify(token) {
@@ -446,6 +456,16 @@ pub enum VerifyError {
 
 /// 按主配置装配。启用但材料不成立 → 启动期直接失败（fail-fast）。
 pub fn build(config: &CredentialsConfig) -> Result<CredentialRuntime, String> {
+    build_with_trust(config, None, &[], &[])
+}
+
+/// 同 [`build`]，并带上 trust bundle 落盘位置、验签公钥与 issuer root 公钥（keyset 验签用）。
+pub fn build_with_trust(
+    config: &CredentialsConfig,
+    trust_bundle_store: Option<&Path>,
+    trust_bundle_verifier_keys: &[wist_auth::signing::VerifierKey],
+    issuer_root_keys: &[wist_auth::signing::VerifierKey],
+) -> Result<CredentialRuntime, String> {
     let file = &config.file;
     let text = std::fs::read_to_string(file)
         .map_err(|err| format!("read credentials.file {}: {err}", file.display()))?;
@@ -620,6 +640,18 @@ pub fn build(config: &CredentialsConfig) -> Result<CredentialRuntime, String> {
             Some(value) => value.resolve("[init].insecure_tls")?,
             None => false,
         };
+        let expected_cred_cert_sha256 = match &init.expected_cred_cert_sha256 {
+            Some(raw) => {
+                let expanded = crate::config::expand_secret(raw)?;
+                let trimmed = expanded.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
         peer_config = peer_config.init(InitConfig {
             // `cred.toml` 不是 BFF 的 RawConfig，但秘密仍走同一个密钥文件：
             // `setup_code = "${SEC_CONSOLE_PEER_SETUP_CODE}"`。
@@ -630,6 +662,7 @@ pub fn build(config: &CredentialsConfig) -> Result<CredentialRuntime, String> {
             },
             ca_file,
             insecure_tls,
+            expected_cred_cert_sha256,
         });
     }
     for issuer in &cred.verify.allowed_issuers {
@@ -638,8 +671,17 @@ pub fn build(config: &CredentialsConfig) -> Result<CredentialRuntime, String> {
     if let Some(path) = &cred.verify.issuer_public_key_file {
         let path = base.join(path);
         for key in load_issuer_keys(&path, require_signature)? {
-            peer_config = peer_config.issuer_public_key(key);
+            peer_config = peer_config.issuer_verifier_key(key);
         }
+    }
+    for key in trust_bundle_verifier_keys {
+        peer_config = peer_config.trust_bundle_verifier_key(key.clone());
+    }
+    for key in issuer_root_keys {
+        peer_config = peer_config.issuer_root_key(key.clone());
+    }
+    if let Some(path) = trust_bundle_store {
+        peer_config = peer_config.trust_bundle_store(path);
     }
 
     let peer = Peer::open(peer_config).map_err(|err| format!("{}: {err}", file.display()))?;
@@ -731,7 +773,11 @@ pub fn spawn_listener(runtime: Arc<CredentialRuntime>) {
 }
 
 /// 读签发方公钥：一行一把（轮换期可同时信任新旧两把）。
-fn load_issuer_keys(path: &Path, required: bool) -> Result<Vec<Vec<u8>>, String> {
+/// 支持旧裸 64-hex（Ed25519）与 `ecdsa-p384-sha384:<194-hex>` 双格式行。
+fn load_issuer_keys(
+    path: &Path,
+    required: bool,
+) -> Result<Vec<wist_auth::signing::VerifierKey>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if !required => {
@@ -753,19 +799,8 @@ fn load_issuer_keys(path: &Path, required: bool) -> Result<Vec<Vec<u8>>, String>
         }
         Err(err) => return Err(format!("read {}: {err}", path.display())),
     };
-    let mut keys = Vec::new();
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let bytes = hex::decode(line)
-            .map_err(|err| format!("{}: issuer public key is not hex: {err}", path.display()))?;
-        if bytes.len() != 32 {
-            return Err(format!(
-                "{}: issuer public key must be 32 bytes, got {}",
-                path.display(),
-                bytes.len()
-            ));
-        }
-        keys.push(bytes);
-    }
+    let keys = wist_auth::signing::parse_verifier_keys(&text)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
     if keys.is_empty() && required {
         return Err(format!("{} contains no public key", path.display()));
     }
@@ -792,7 +827,7 @@ mod tests {
             .expect("write key");
         let keys = load_issuer_keys(&path, true).expect("load");
         assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0], vec![0xaa; 32]);
+        assert_eq!(keys[0].public_key_hex(), "aa".repeat(32));
 
         std::fs::write(&path, "\n").expect("write empty");
         assert!(load_issuer_keys(&path, true).is_err());
@@ -989,6 +1024,20 @@ endpoint = "https://field.internal:18802/api/v1/internal/credentials"
 
         // 引号里的字符串（栈用 `"${FIELD_API_CRED_INSECURE_TLS}"`）
         build_from(&dir, &init_toml("\"false\"")).expect("quoted string must parse");
+    }
+
+    #[test]
+    fn expected_entry_fingerprint_is_validated() {
+        let dir = temp_dir("pin");
+        let sha = "ab".repeat(32);
+        let ok = format!(
+            "{VERIFY}\n[init]\nsetup_code = \"crp_test_setup_code\"\ninsecure_tls = true\nexpected_cred_cert_sha256 = \"{sha}\"\n\n[publish]\nendpoint = \"https://field.internal:18802/api/v1/internal/credentials\"\n"
+        );
+        build_from(&dir, &ok).expect("valid expected fingerprint must build");
+
+        let bad = ok.replace(&sha, "not-a-sha256");
+        let error = build_from(&dir, &bad).expect_err("malformed expected fingerprint must fail");
+        assert!(error.contains("expected_cred_cert_sha256"), "{error}");
     }
 
     #[test]

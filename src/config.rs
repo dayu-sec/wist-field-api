@@ -29,6 +29,8 @@ pub struct Config {
     pub integration: IntegrationConfig,
     /// 数据分发：把本栈数据按客户推送到中心快照端点。`targets` 空 = 未启用。
     pub distribution: DistributionConfig,
+    /// trust bundle 消费：cred 经 peer 推送落盘后用于构建分发信任根。
+    pub trust: TrustConfig,
     /// 业务层：主机集合 → 命名的逻辑单元。空 = 还没做归属记账。
     pub business: Vec<BusinessUnit>,
 }
@@ -150,6 +152,30 @@ pub struct MetricsConfig {
     pub write_url: Option<String>,
 }
 
+/// trust bundle 消费配置（`[trust]`）。
+#[derive(Debug, Clone)]
+pub struct TrustConfig {
+    /// cred 经 peer 推送落盘的 bundle；`None` = 不消费。
+    pub bundle_file: Option<PathBuf>,
+    /// 显式验签公钥文件；`None` = 按默认位置/兼容路径解析。
+    pub trust_bundle_public_key_file: Option<PathBuf>,
+    /// `identity/trust/trust-bundle-signing.pub` 解析后的默认路径（相对主配置目录）。
+    pub default_public_key_file: PathBuf,
+    /// service 白名单；空 = 只按 hosts（不按 service 过滤）。
+    pub services: Vec<String>,
+}
+
+impl Default for TrustConfig {
+    fn default() -> Self {
+        Self {
+            bundle_file: None,
+            trust_bundle_public_key_file: None,
+            default_public_key_file: PathBuf::from("identity/trust/trust-bundle-signing.pub"),
+            services: vec!["wist-center".to_string()],
+        }
+    }
+}
+
 /// 数据分发：定时把本栈数据（如安全访问单元导出）按客户推送到中心。
 #[derive(Debug, Clone)]
 pub struct DistributionConfig {
@@ -227,6 +253,8 @@ impl Config {
             toml::from_str(&raw).with_context(|| format!("parse config {}", path.display()))?;
         let env = secret_dict()?;
         let mut config = raw.resolve(&env)?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new(""));
+        config.trust = absolutize_trust(config.trust, base_dir);
         config.distribution = load_distribution_config(
             &path,
             config.atlas.as_ref(),
@@ -235,6 +263,22 @@ impl Config {
         )?;
         Ok(config)
     }
+}
+
+/// 相对路径按主配置目录解析（与 distribution.ca_file 一致）。
+fn absolutize_trust(mut trust: TrustConfig, base_dir: &Path) -> TrustConfig {
+    if let Some(path) = trust.bundle_file.as_ref()
+        && path.is_relative()
+    {
+        trust.bundle_file = Some(base_dir.join(path));
+    }
+    if let Some(path) = trust.trust_bundle_public_key_file.as_ref()
+        && path.is_relative()
+    {
+        trust.trust_bundle_public_key_file = Some(base_dir.join(path));
+    }
+    trust.default_public_key_file = base_dir.join(&trust.default_public_key_file);
+    trust
 }
 
 /// 读取独立的分发配置文件：`WIST_FIELD_DISTRIBUTION_CONFIG` 显式指定，
@@ -347,7 +391,33 @@ struct RawConfig {
     #[serde(default)]
     integration: RawIntegration,
     #[serde(default)]
+    trust: RawTrust,
+    #[serde(default)]
     business: RawBusiness,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTrust {
+    #[serde(default)]
+    bundle_file: String,
+    #[serde(default)]
+    trust_bundle_public_key_file: String,
+    #[serde(default = "default_trust_services")]
+    services: Vec<String>,
+}
+
+fn default_trust_services() -> Vec<String> {
+    vec!["wist-center".to_string()]
+}
+
+impl Default for RawTrust {
+    fn default() -> Self {
+        Self {
+            bundle_file: String::new(),
+            trust_bundle_public_key_file: String::new(),
+            services: default_trust_services(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -707,6 +777,34 @@ impl RawConfig {
                 history_path: default_history_path,
                 ..DistributionConfig::default()
             },
+            trust: TrustConfig {
+                bundle_file: if self.trust.bundle_file.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(expand(env, &self.trust.bundle_file)?))
+                },
+                trust_bundle_public_key_file: if self
+                    .trust
+                    .trust_bundle_public_key_file
+                    .trim()
+                    .is_empty()
+                {
+                    None
+                } else {
+                    Some(PathBuf::from(expand(
+                        env,
+                        &self.trust.trust_bundle_public_key_file,
+                    )?))
+                },
+                default_public_key_file: PathBuf::from("identity/trust/trust-bundle-signing.pub"),
+                services: self
+                    .trust
+                    .services
+                    .into_iter()
+                    .map(|service| service.trim().to_ascii_lowercase())
+                    .filter(|service| !service.is_empty())
+                    .collect(),
+            },
             business: resolve_business(self.business)?,
         })
     }
@@ -873,6 +971,52 @@ mod tests {
         assert!(config.atlas.is_none());
         assert!(config.integration.sink_url.is_none());
         assert!(config.integration.sink_health_url.is_none());
+    }
+
+    #[test]
+    fn trust_section_defaults_and_parses_services() {
+        let config = parse(
+            r#"
+            [auth]
+            mode = "ingress"
+
+            [evidence]
+            base_url = "http://x"
+            tenant = "t-001"
+            "#,
+        )
+        .expect("minimal ingress config");
+        assert!(config.trust.bundle_file.is_none());
+        assert!(config.trust.trust_bundle_public_key_file.is_none());
+        assert_eq!(config.trust.services, vec!["wist-center"]);
+
+        let config = parse(
+            r#"
+            [auth]
+            mode = "ingress"
+
+            [evidence]
+            base_url = "http://x"
+            tenant = "t-001"
+
+            [trust]
+            bundle_file = "/var/lib/wist/field-api/state/trust-bundle.json"
+            trust_bundle_public_key_file = "identity/trust/trust-bundle-signing.pub"
+            services = ["Wist-Center", "other"]
+            "#,
+        )
+        .expect("config with [trust]");
+        assert_eq!(
+            config.trust.bundle_file,
+            Some(PathBuf::from(
+                "/var/lib/wist/field-api/state/trust-bundle.json"
+            ))
+        );
+        assert_eq!(
+            config.trust.trust_bundle_public_key_file,
+            Some(PathBuf::from("identity/trust/trust-bundle-signing.pub"))
+        );
+        assert_eq!(config.trust.services, vec!["wist-center", "other"]);
     }
 
     #[test]

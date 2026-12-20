@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 0.13.0 · 2026-12-20
+
+- **trust bundle 与 issuer keyset 消费**：
+  - 新增 `[trust]` 配置（`bundle_file` / `trust_bundle_public_key_file` / `default_public_key_file` / `services`）；
+  - 启动加载 trust bundle / issuer keyset（Ed25519 / ECDSA P-384 两种公钥算法，支持多 root、
+    keyset `roots` 元数据自动采纳与 generation 单调校验），验签失败或 bundle services 未命中时给出明确日志；
+  - 凭据验签钥与 trust-bundle 验签钥分离；数据分发 HTTP 客户端按匹配的服务/主机加载信任锚；
+  - 新增 `build_with_trust` / `trust_bundle_rx` 供宿主订阅热更新；
+  - `distribution.toml` 的 `ca_file` 仍保留作为额外分发信任锚。
+- 依赖升级：`wist-cred-peer 0.6` / `wist-auth 0.4`（P-384 与 trust bundle 支持）。
+
 ## 0.12.1 · 2026-12-18
 
 - **数据分发支持中心私有 CA**：`distribution.toml` 新增可选 `ca_file`（PEM，相对 distribution.toml 或绝对路径），

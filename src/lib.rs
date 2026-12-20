@@ -7,4 +7,5 @@ pub mod credentials;
 pub mod distribution;
 pub mod metrics;
 pub mod openapi;
+pub mod trust;
 pub mod upstream;

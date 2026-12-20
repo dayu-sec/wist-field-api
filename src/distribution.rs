@@ -341,8 +341,12 @@ async fn distribute_one(
         target.kind,
         urlencode_component(tenant)
     );
-    let push = state
-        .http
+    let distribution_http = state
+        .distribution_http
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    let push = distribution_http
         .put(&snapshot_url)
         .bearer_auth(&target.token)
         .header(header::CONTENT_TYPE, content_type)
@@ -369,7 +373,22 @@ async fn distribute_one(
             }
         }
         Err(err) => {
-            result.detail = format!("PUT snapshot failed: {err}");
+            let mut detail = format!("PUT snapshot failed: {err}");
+            let lowered = err.to_string().to_ascii_lowercase();
+            if lowered.contains("certificate")
+                || lowered.contains("unknownissuer")
+                || lowered.contains("tls")
+                || lowered.contains("handshake")
+            {
+                let trust = state.trust.status();
+                if trust.anchors_matched == 0 {
+                    detail.push_str(&format!(
+                        "; no matching trust anchors for service={:?} (bundle_state={}, services={:?}, skipped_service={})",
+                        target.id, trust.state, trust.services, trust.skipped_service
+                    ));
+                }
+            }
+            result.detail = detail;
         }
     }
     result

@@ -34,6 +34,10 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub evidence: Arc<EvidenceClient>,
     pub http: reqwest::Client,
+    /// 数据分发专用 client（显式 CA + trust bundle 匹配锚；`Policy::none()`）。
+    pub distribution_http: Arc<std::sync::RwLock<reqwest::Client>>,
+    /// trust bundle 运行时（验签/过滤/热更新状态）。
+    pub trust: Arc<crate::trust::TrustRuntime>,
     /// `auth.mode = "cred"` 时存在；`ingress` 时 `None`.
     pub credentials: Option<Arc<crate::credentials::CredentialRuntime>>,
     /// 数据分发：保存历史记录 + 串行化每一轮推送。
@@ -276,6 +280,7 @@ struct Health {
     customers: serde_json::Value,
     sources: serde_json::Value,
     interfaces: serde_json::Value,
+    trust: crate::trust::TrustStatus,
 }
 
 /// 直接给全栈版本的环境变量（优先于文件）。
@@ -318,6 +323,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
         customers: customer_manifest(&state),
         interfaces: json!(snapshot.interfaces),
         sources: snapshot.sources,
+        trust: state.trust.status(),
     })
     .into_response()
 }

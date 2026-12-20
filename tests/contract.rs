@@ -18,6 +18,7 @@ use wist_field_api::api::{self, AppState};
 use wist_field_api::config::{
     AtlasConfig, AuthConfig, AuthMode, Config, DistributionConfig, DistributionSource,
     DistributionTarget, EvidenceConfig, IntegrationConfig, MetricsConfig, ServerConfig,
+    TrustConfig,
 };
 use wist_field_api::upstream::EvidenceClient;
 
@@ -48,6 +49,14 @@ fn config(base_url: String, mode: AuthMode) -> Config {
             allowed_kinds: vec!["investigation_report".to_string()],
         },
         distribution: DistributionConfig::default(),
+        trust: TrustConfig {
+            bundle_file: None,
+            trust_bundle_public_key_file: None,
+            default_public_key_file: std::path::PathBuf::from(
+                "identity/trust/trust-bundle-signing.pub",
+            ),
+            services: vec!["wist-center".to_string()],
+        },
         business: Vec::new(),
     }
 }
@@ -62,10 +71,13 @@ fn state(config: Config) -> AppState {
         .no_proxy()
         .build()
         .expect("http client");
+    let trust = wist_field_api::trust::TrustRuntime::load(&config, None);
     AppState {
         config: Arc::new(config),
         evidence: Arc::new(evidence),
-        http,
+        http: http.clone(),
+        distribution_http: Arc::new(std::sync::RwLock::new(http)),
+        trust,
         credentials: None,
         distributor,
     }
