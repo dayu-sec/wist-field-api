@@ -260,17 +260,17 @@ impl TrustRuntime {
                                 && !new_roots.is_empty()
                             {
                                 if keyset.generation >= root_generation {
-                                    if let Some(state_path) = &root_state_path {
-                                        if let Err(error) = persist_root_state(
+                                    if let Some(state_path) = &root_state_path
+                                        && let Err(error) = persist_root_state(
                                             state_path,
                                             keyset.generation,
                                             &new_roots,
-                                        ) {
-                                            log::warn!(
-                                                "trust: persist issuer root state {} failed: {error}",
-                                                state_path.display()
-                                            );
-                                        }
+                                        )
+                                    {
+                                        log::warn!(
+                                            "trust: persist issuer root state {} failed: {error}",
+                                            state_path.display()
+                                        );
                                     }
                                     root_keys = new_roots;
                                     root_generation = keyset.generation;
@@ -484,11 +484,7 @@ fn apply_text(
 fn keyset_verifier_keys(keyset: &IssuerKeySet) -> Vec<VerifierKey> {
     let mut keys = Vec::new();
     for key in &keyset.keys {
-        if !key
-            .purpose
-            .iter()
-            .any(|purpose| *purpose == KeyPurpose::TrustBundle)
-        {
+        if !key.purpose.contains(&KeyPurpose::TrustBundle) {
             continue;
         }
         if key.status == KeyStatus::Retired {

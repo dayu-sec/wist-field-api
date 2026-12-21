@@ -1333,6 +1333,7 @@ endpoint = "https://console.internal:18802/api/v1/internal/credentials"
         listen_addr: "127.0.0.1:0".to_string(),
         store_path: dir.join("credentials.json"),
         required_roles: vec!["read".to_string()],
+        trust_anchors: Vec::new(),
     })
     .expect("credentials");
     assert!(!runtime.is_initialized());
@@ -1461,6 +1462,7 @@ roles = ["read"]
             listen_addr: "127.0.0.1:0".to_string(),
             store_path: dir.join("credentials.json"),
             required_roles: vec!["read".to_string()],
+            trust_anchors: Vec::new(),
         })
         .expect("credentials"),
     );
@@ -1558,6 +1560,7 @@ roles = ["read"]
             listen_addr: "127.0.0.1:0".to_string(),
             store_path: dir.join("credentials.json"),
             required_roles: vec!["read".to_string()],
+            trust_anchors: Vec::new(),
         })
         .expect("credentials"),
     );
@@ -2134,6 +2137,7 @@ roles = [{known_roles}]
         listen_addr: "127.0.0.1:0".to_string(),
         store_path,
         required_roles: vec!["read".to_string()],
+        trust_anchors: Vec::new(),
     })
     .expect("credentials runtime");
 

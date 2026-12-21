@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use wist_cred_peer::{Config as PeerConfig, IdentityFiles, InitConfig, Peer};
+use wist_cred_peer::{Config as PeerConfig, IdentityFiles, InitConfig, Peer, TrustAnchorFile};
 
-use crate::config::CredentialsConfig;
+use crate::config::{CredentialsConfig, TrustAnchorConfig};
 
 /// `cred.toml` 的结构。
 ///
@@ -683,6 +683,7 @@ pub fn build_with_trust(
     if let Some(path) = trust_bundle_store {
         peer_config = peer_config.trust_bundle_store(path);
     }
+    peer_config = apply_trust_anchors(peer_config, &config.trust_anchors, base);
 
     let peer = Peer::open(peer_config).map_err(|err| format!("{}: {err}", file.display()))?;
     if peer.rejected_on_load() > 0 {
@@ -715,6 +716,28 @@ pub fn build_with_trust(
         required_roles: config.required_roles.clone(),
         listener_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     })
+}
+
+/// 把配置里的信任锚文件挂到 peer（cred 主动来 `GET /api/v1/internal/trust-anchors` 拉取）。
+/// 相对路径按 `cred.toml` 所在目录解。
+fn apply_trust_anchors(
+    mut peer_config: PeerConfig,
+    anchors: &[TrustAnchorConfig],
+    base: &Path,
+) -> PeerConfig {
+    for anchor in anchors {
+        let file = if anchor.file.is_absolute() {
+            anchor.file.clone()
+        } else {
+            base.join(&anchor.file)
+        };
+        let mut item = TrustAnchorFile::new(file).hosts(anchor.hosts.iter().cloned());
+        if let Some(id) = &anchor.id {
+            item = item.id(id.clone());
+        }
+        peer_config = peer_config.trust_anchor(item);
+    }
+    peer_config
 }
 
 /// 起收数监听（mTLS）。与业务监听并行跑，互不影响。
@@ -846,6 +869,7 @@ mod tests {
             listen_addr: "0.0.0.0:3103".to_string(),
             store_path: PathBuf::from("state/credentials.json"),
             required_roles: vec!["read".to_string()],
+            trust_anchors: Vec::new(),
         };
         let error = build(&config).expect_err("missing file must fail");
         assert!(error.contains("/nonexistent/cred.toml"), "{error}");
@@ -907,6 +931,7 @@ endpoint = "https://field.internal:18802/api/v1/internal/credentials"
             listen_addr: "127.0.0.1:3103".to_string(),
             store_path: dir.join("credentials.json"),
             required_roles: vec!["read".to_string()],
+            trust_anchors: Vec::new(),
         })
     }
 
@@ -1285,6 +1310,39 @@ endpoint = "https://field.internal:18802/api/v1/internal/credentials"
     }
 
     #[test]
+    fn trust_anchors_are_wired_to_the_cred_peer() {
+        use wist_pki::CertificateAuthority;
+        let dir = temp_dir("anchors");
+        let (_authority, ca_pem, _key) =
+            CertificateAuthority::generate("Wist Console Web CA").expect("generate CA");
+        std::fs::write(dir.join("web-ca.crt.pem"), ca_pem).expect("write CA");
+        let cred_toml = dir.join("cred.toml");
+        std::fs::write(&cred_toml, format!("{VERIFY}{INIT_AND_PUBLISH}")).expect("write cred.toml");
+
+        let runtime = build(&CredentialsConfig {
+            file: cred_toml,
+            listen_addr: "127.0.0.1:0".to_string(),
+            store_path: dir.join("credentials.json"),
+            required_roles: vec!["read".to_string()],
+            trust_anchors: vec![TrustAnchorConfig {
+                file: PathBuf::from("web-ca.crt.pem"),
+                hosts: vec!["field.example.com".to_string()],
+                id: Some("field-web-ca".to_string()),
+            }],
+        })
+        .expect("build runtime");
+
+        let served = runtime
+            .peer()
+            .served_trust_anchors()
+            .expect("served trust anchors");
+        assert_eq!(served.anchors.len(), 1);
+        assert_eq!(served.anchors[0].id.as_deref(), Some("field-web-ca"));
+        assert_eq!(served.anchors[0].hosts, vec!["field.example.com"]);
+        assert_eq!(served.revision.len(), 64);
+    }
+
+    #[test]
     fn peer_verify_extracts_resources_tenants_from_store() {
         let dir = temp_dir("cred-resources-tenants");
         write_materials(&dir);
@@ -1324,6 +1382,7 @@ endpoint = "https://field.internal:18802/api/v1/internal/credentials"
             listen_addr: "127.0.0.1:0".to_string(),
             store_path,
             required_roles: vec!["read".to_string()],
+            trust_anchors: Vec::new(),
         })
         .expect("build runtime");
 

@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.14.0 · 2026-12-21
+
+- **向 cred 暴露信任证书**：新增 `[credentials.trust_anchors]` 配置（`file` / 可选 `hosts` / 可选 `id`），
+  通过 `wist-cred-peer 0.7` 的 `GET /api/v1/internal/trust-anchors` 供 cred 主动拉取；
+  相对路径按 `cred.toml` 所在目录解析，`hosts` 留空由 cred 回落为认证系统登记的 host。
+- 依赖升级：`wist-cred-peer 0.7`（信任证书导出端点与 `TrustAnchorFile`）。
+
 ## 0.13.0 · 2026-12-20
 
 - **trust bundle 与 issuer keyset 消费**：

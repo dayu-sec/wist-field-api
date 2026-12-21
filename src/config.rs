@@ -101,6 +101,19 @@ pub struct CredentialsConfig {
     pub store_path: PathBuf,
     /// 进入 console 需要的角色（cred 页面签发时选的角色组合里至少要命中一个）。
     pub required_roles: Vec<String>,
+    /// 向 cred 暴露的信任证书（cred 主动来拉取）：本服务的 web CA / 证书文件。
+    pub trust_anchors: Vec<TrustAnchorConfig>,
+}
+
+/// `[credentials.trust_anchors]`：一个公开给 cred 拉取的证书文件。
+///
+/// `file` 相对路径按 `cred.toml` 所在目录解；`hosts` 为空 = 由 cred 回落为
+/// 该认证系统登记的 host；`id` 不写时由 cred 按 `peer-<service>-<sha12>` 生成。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustAnchorConfig {
+    pub file: PathBuf,
+    pub hosts: Vec<String>,
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -524,6 +537,18 @@ struct RawCredentials {
     store_path: String,
     #[serde(default = "default_required_roles")]
     required_roles: Vec<String>,
+    #[serde(default)]
+    trust_anchors: Vec<RawCredentialsTrustAnchor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCredentialsTrustAnchor {
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    hosts: Vec<String>,
+    #[serde(default)]
+    id: Option<String>,
 }
 
 fn default_credentials_listen() -> String {
@@ -678,11 +703,35 @@ impl RawConfig {
                 if raw.required_roles.is_empty() {
                     bail!("credentials.required_roles must list at least one role");
                 }
+                let mut trust_anchors = Vec::with_capacity(raw.trust_anchors.len());
+                for (index, anchor) in raw.trust_anchors.into_iter().enumerate() {
+                    let file = expand(env, &anchor.file)?;
+                    let file = file.trim();
+                    if file.is_empty() {
+                        bail!("credentials.trust_anchors[{index}].file must not be empty");
+                    }
+                    let hosts = anchor
+                        .hosts
+                        .into_iter()
+                        .map(|host| host.trim().to_string())
+                        .filter(|host| !host.is_empty())
+                        .collect();
+                    let id = anchor
+                        .id
+                        .map(|id| id.trim().to_string())
+                        .filter(|id| !id.is_empty());
+                    trust_anchors.push(TrustAnchorConfig {
+                        file: file.into(),
+                        hosts,
+                        id,
+                    });
+                }
                 Some(CredentialsConfig {
                     file: expand(env, &raw.file)?.into(),
                     listen_addr: expand(env, &raw.listen_addr)?,
                     store_path: expand(env, &raw.store_path)?.into(),
                     required_roles: raw.required_roles,
+                    trust_anchors,
                 })
             }
             None => None,
@@ -974,6 +1023,64 @@ mod tests {
     }
 
     #[test]
+    fn credentials_trust_anchors_are_parsed() {
+        let config = parse(
+            r#"
+            [credentials]
+            file = "/cred/cred.toml"
+
+            [[credentials.trust_anchors]]
+            file = "/certs/public/web-ca.crt.pem"
+            hosts = ["field.example.com", " field2.example.com "]
+            id = "field-web-ca"
+
+            [[credentials.trust_anchors]]
+            file = "relative/web-ca.pem"
+            id = "  "
+
+            [evidence]
+            base_url = "http://127.0.0.1:8443"
+            tenant = "t-001"
+            "#,
+        )
+        .expect("config with trust anchors");
+        let credentials = config.credentials.as_ref().expect("credentials");
+        assert_eq!(credentials.trust_anchors.len(), 2);
+        let first = &credentials.trust_anchors[0];
+        assert_eq!(first.file, PathBuf::from("/certs/public/web-ca.crt.pem"));
+        assert_eq!(first.hosts, vec!["field.example.com", "field2.example.com"]);
+        assert_eq!(first.id.as_deref(), Some("field-web-ca"));
+        let second = &credentials.trust_anchors[1];
+        assert_eq!(second.file, PathBuf::from("relative/web-ca.pem"));
+        assert!(second.hosts.is_empty());
+        assert_eq!(second.id, None);
+    }
+
+    #[test]
+    fn empty_trust_anchor_file_is_rejected() {
+        let error = parse(
+            r#"
+            [credentials]
+            file = "/cred/cred.toml"
+
+            [[credentials.trust_anchors]]
+            file = ""
+
+            [evidence]
+            base_url = "http://127.0.0.1:8443"
+            tenant = "t-001"
+            "#,
+        )
+        .expect_err("empty trust anchor file must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("credentials.trust_anchors[0].file"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn trust_section_defaults_and_parses_services() {
         let config = parse(
             r#"
@@ -1202,6 +1309,7 @@ mod tests {
             listen_addr: "0.0.0.0:3103".to_string(),
             store_path: "/var/lib/wist-field-api/credentials.json".into(),
             required_roles: vec!["read".to_string()],
+            trust_anchors: Vec::new(),
         };
         let config = resolve_distribution(
             raw,

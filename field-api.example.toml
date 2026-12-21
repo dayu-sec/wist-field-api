@@ -22,6 +22,12 @@ file = "identity/console/cred/cred.toml"
 listen_addr = "127.0.0.1:19310"
 store_path = "state/credentials.json"
 required_roles = ["read"]
+# 向 cred 暴露的信任证书（cred 主动来拉取）：本服务的 web CA / 证书文件。
+# file 为容器内可读路径（相对路径按 cred.toml 所在目录解）；hosts 留空由 cred 回落。
+# [[credentials.trust_anchors]]
+# file = "/certs/public/web-ca.crt.pem"
+# hosts = ["field.example.com"]
+# id = "field-web-ca"
 
 # 到证据服务的身份：BFF 持有的**唯一**凭据来源，浏览器不接受这三项传参。
 [evidence]

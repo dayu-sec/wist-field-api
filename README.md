@@ -195,6 +195,9 @@ mTLS 推到 `credentials.listen_addr`（默认 `3103`），BFF 用 `wist-cred-pe
 `auth.mode = "ingress"`：交给入口（VPN / 堡垒机 / 反代）认证，再把操作员写在 `x-field-operator` 里。
 **没有「不校验」这一档** —— 一个计算区界面不该默认谁都能进。
 
+`[credentials.trust_anchors]` 可向 cred 暴露本服务的信任证书（`file` / 可选 `hosts` / 可选 `id`），
+由 cred 通过 `GET /api/v1/internal/trust-anchors` 主动拉取；相对路径按 `cred.toml` 所在目录解析。
+
 ## 运行
 
 ```bash
