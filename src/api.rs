@@ -167,6 +167,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/flows", get(list_flows))
         .route("/api/flows/peers", get(list_flow_peers))
         .route("/api/flows/aggregate", get(list_flow_aggregate))
+        .route(
+            "/api/flows/aggregate/attributed",
+            get(list_flow_aggregate_attributed),
+        )
         .route("/api/flows/internal", get(list_flow_internal))
         .route(
             "/api/evidence/{cmd_id}",
@@ -1147,6 +1151,62 @@ async fn list_flow_aggregate(
     {
         Ok(response) => passthrough(response),
         Err(err) => upstream_failed(err),
+    }
+}
+
+/// `GET /api/flows/aggregate/attributed?...`：流量拓扑聚合 + 对端地址的云网络归因。
+///
+/// 筛选参数与 `/api/flows/aggregate` 完全一致（原样交给证据服务校验）；
+/// 归因只查 atlas 的精确过滤接口，命中多个时返回全部候选并标 `ambiguous`，不猜。
+async fn list_flow_aggregate_attributed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let principal = match authorize_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(response) => return *response,
+    };
+    let (requested, rest) = split_tenant(query.as_deref().unwrap_or(""));
+    let tenant = match resolve_tenant(&state, &principal, requested.as_deref()) {
+        Ok(tenant) => tenant,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(atlas) = state.config.atlas.as_ref() else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "atlas_not_configured",
+            "this service has no atlas.base_url configured",
+        );
+    };
+    let query = Some(rest).filter(|raw| !raw.is_empty());
+    let response = match state
+        .evidence
+        .flow_aggregate(&tenant, query.as_deref())
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => return upstream_failed(err),
+    };
+    if response.status != StatusCode::OK {
+        return passthrough(response);
+    }
+    let aggregate: serde_json::Value = match serde_json::from_slice(&response.body) {
+        Ok(value) => value,
+        Err(err) => {
+            log::warn!("event=FlowAggregateDecodeFailed error={err}");
+            return upstream_failed("evidence aggregate response could not be decoded".to_string());
+        }
+    };
+    match crate::attribution::attribute_aggregate(&state.http, atlas, &tenant, aggregate).await {
+        Ok(body) => {
+            let mut response = Json(body).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(crate::attribution::AttributionError::Upstream(message)) => upstream_failed(message),
     }
 }
 

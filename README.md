@@ -96,6 +96,20 @@ POST /api/distribution/run
 的令牌）在本机回环调固定几条接口，证明「鉴权 + 路由 + 上游」这一整条是通的，
 不改变任何业务数据。控制台页面因此可以直接“填一把令牌，点一下验证”。
 
+## 流量聚合归因
+
+`GET /api/flows/aggregate/attributed?…` 的参数与 `GET /api/flows/aggregate` 完全一致，
+额外对聚合结果里的每个 `edges[].peer_addr` 做云网络归因：
+
+- 公网地址查 atlas `GET /api/v2/public-addresses?address=<ip>`，私有地址查
+  `GET /api/v2/network-interfaces?private_ip=<ip>`；公网地址若绑定到 ENI，再按
+  `target_private_address` 补查一次网卡，把 VPC / 子网 / 主机 / 安全组一起带回；
+- 地址按批查询（每批最多 200 个，与 atlas 的过滤上限对齐），不按 IP 逐个发请求；
+- 响应新增 `attributions`（按地址去重、顺序稳定），每条带判别字段 `match_kind`：
+  `exact` 带单个 `candidate`，`ambiguous` 带 `candidates`（≥2，例如不同 VPC 的私网地址重复），
+  `unresolved` 不带候选；
+- 归因是读侧展示口径，**不写回 atlas**；未配置 `[atlas] base_url` 时返 404 `atlas_not_configured`。
+
 ## 数据分发
 
 把本栈算出来的数据按客户推送到中心快照端点（如安全访问单元导出）：

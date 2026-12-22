@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 pub mod api;
+pub mod attribution;
 pub mod config;
 pub mod credentials;
 pub mod distribution;

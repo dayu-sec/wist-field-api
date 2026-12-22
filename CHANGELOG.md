@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 0.15.0 · 2026-12-22
+
+- **新增流量聚合对端地址归因** `GET /api/flows/aggregate/attributed`：参数与
+  `/api/flows/aggregate` 一致，读侧按 `edges[].peer_addr` 查询 Atlas 的
+  `public-addresses?address=` 与 `network-interfaces?private_ip=`，响应新增按地址去重的
+  `attributions`；用判别字段 `match_kind` 区分 `exact`（单候选）、`ambiguous`（多候选，
+  如不同 VPC 重复私网地址）与 `unresolved`（无命中）。公网地址绑定到 ENI 时补查网卡并带回
+  VPC / 子网 / 主机 / 安全组信息；地址按每批最多 200 个查询，不按 IP 逐个发请求。
+- 归因只读查询 Atlas，不写回资产；未配置 `[atlas] base_url` 返回 404
+  `atlas_not_configured`，Atlas 故障返回 502 `field_upstream_failed`；evidence 的 4xx / 5xx
+  响应保持原样透传。
+- `GET /api/evidence/openapi.json` 同步登记新端点、归因判别 schema 与错误码；README 补充
+  接口说明。
+
 ## 0.14.0 · 2026-12-21
 
 - **向 cred 暴露信任证书**：新增 `[credentials.trust_anchors]` 配置（`file` / 可选 `hosts` / 可选 `id`），

@@ -86,6 +86,7 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                                         "evidence_not_found",
                                         "evidence_presign_unsupported",
                                         "flow_query_invalid",
+                                        "atlas_not_configured",
                                         "field_upstream_failed",
                                         "peer_not_initialized"
                                     ]
@@ -265,6 +266,151 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                         "coverage": { "$ref": "#/components/schemas/FlowCoverage" }
                     }
                 },
+                "AttributionPrivateIp": {
+                    "type": "object",
+                    "description": "归因候选网卡上的一个私网地址。",
+                    "required": ["address"],
+                    "properties": {
+                        "address": { "type": "string" },
+                        "is_primary": { "type": "boolean" },
+                        "public_ip_address": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                },
+                "AttributionNetworkInterface": {
+                    "type": "object",
+                    "description": "命中私网地址的 ENI 候选。",
+                    "required": ["kind", "resource_id", "resource_name", "external_ref", "private_ips"],
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["network_interface"] },
+                        "resource_id": { "type": "string" },
+                        "resource_name": { "type": "string" },
+                        "external_ref": { "type": "string" },
+                        "cloud_account": { "type": "string" },
+                        "region": { "type": "string" },
+                        "status": { "type": "string" },
+                        "vpc_external_ref": { "type": "string" },
+                        "network_domain_id": { "type": "string" },
+                        "subnet_external_ref": { "type": "string" },
+                        "network_segment_id": { "type": "string" },
+                        "network_segment_name": { "type": "string" },
+                        "attached_instance_external_ref": { "type": "string" },
+                        "attached_host_id": { "type": "string" },
+                        "attached_host_name": { "type": "string" },
+                        "private_ips": { "type": "array", "items": { "$ref": "#/components/schemas/AttributionPrivateIp" } },
+                        "security_group_ids": { "type": "array", "items": { "type": "string" } },
+                        "security_group_names": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "additionalProperties": false
+                },
+                "AttributionPublicAddressBinding": {
+                    "type": "object",
+                    "description": "公网地址当前绑定；绑定到 ENI 时附带解析出的网卡信息。",
+                    "required": ["target_resource_type", "target_external_ref"],
+                    "properties": {
+                        "target_resource_type": { "type": "string", "description": "绑定目标资源类型（如 network_interface / nat_gateway / host）。" },
+                        "target_resource_id": { "type": "string" },
+                        "target_external_ref": { "type": "string" },
+                        "target_private_address": { "type": "string" },
+                        "network_interface": { "$ref": "#/components/schemas/AttributionNetworkInterface" }
+                    },
+                    "additionalProperties": false
+                },
+                "AttributionPublicAddress": {
+                    "type": "object",
+                    "description": "命中公网地址的资源候选。",
+                    "required": ["kind", "resource_id", "resource_name", "address", "address_kind", "address_family"],
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["public_address"] },
+                        "resource_id": { "type": "string" },
+                        "resource_name": { "type": "string" },
+                        "address": { "type": "string" },
+                        "address_kind": { "type": "string" },
+                        "address_family": { "type": "string", "enum": ["ipv4", "ipv6"] },
+                        "cloud_account": { "type": "string" },
+                        "region": { "type": "string" },
+                        "provider": { "type": "string" },
+                        "reported_status": { "type": "string" },
+                        "binding": { "$ref": "#/components/schemas/AttributionPublicAddressBinding" }
+                    },
+                    "additionalProperties": false
+                },
+                "AttributionCandidate": {
+                    "oneOf": [
+                        { "$ref": "#/components/schemas/AttributionNetworkInterface" },
+                        { "$ref": "#/components/schemas/AttributionPublicAddress" }
+                    ],
+                    "discriminator": {
+                        "propertyName": "kind",
+                        "mapping": {
+                            "network_interface": "#/components/schemas/AttributionNetworkInterface",
+                            "public_address": "#/components/schemas/AttributionPublicAddress"
+                        }
+                    }
+                },
+                "FlowAddressAttributionExact": {
+                    "type": "object",
+                    "required": ["address", "match_kind", "candidate"],
+                    "properties": {
+                        "address": { "type": "string" },
+                        "match_kind": { "type": "string", "enum": ["exact"] },
+                        "candidate": { "$ref": "#/components/schemas/AttributionCandidate" }
+                    },
+                    "additionalProperties": false
+                },
+                "FlowAddressAttributionAmbiguous": {
+                    "type": "object",
+                    "required": ["address", "match_kind", "candidates"],
+                    "properties": {
+                        "address": { "type": "string" },
+                        "match_kind": { "type": "string", "enum": ["ambiguous"] },
+                        "candidates": { "type": "array", "minItems": 2, "items": { "$ref": "#/components/schemas/AttributionCandidate" } }
+                    },
+                    "additionalProperties": false
+                },
+                "FlowAddressAttributionUnresolved": {
+                    "type": "object",
+                    "required": ["address", "match_kind"],
+                    "properties": {
+                        "address": { "type": "string" },
+                        "match_kind": { "type": "string", "enum": ["unresolved"] }
+                    },
+                    "additionalProperties": false
+                },
+                "FlowAddressAttribution": {
+                    "oneOf": [
+                        { "$ref": "#/components/schemas/FlowAddressAttributionExact" },
+                        { "$ref": "#/components/schemas/FlowAddressAttributionAmbiguous" },
+                        { "$ref": "#/components/schemas/FlowAddressAttributionUnresolved" }
+                    ],
+                    "discriminator": {
+                        "propertyName": "match_kind",
+                        "mapping": {
+                            "exact": "#/components/schemas/FlowAddressAttributionExact",
+                            "ambiguous": "#/components/schemas/FlowAddressAttributionAmbiguous",
+                            "unresolved": "#/components/schemas/FlowAddressAttributionUnresolved"
+                        }
+                    }
+                },
+                "FlowAttributedAggregatePage": {
+                    "type": "object",
+                    "description": "流量拓扑聚合 + 每个对端地址的云网络归因。聚合字段与 FlowAggregatePage 同口径。",
+                    "required": ["plane", "total_edges", "hidden_edges", "truncated", "edges", "buckets", "coverage", "attributions"],
+                    "properties": {
+                        "plane": { "type": "string", "enum": ["internet", "full"] },
+                        "total_edges": { "type": "integer" },
+                        "hidden_edges": { "type": "integer" },
+                        "truncated": { "type": "boolean" },
+                        "edges": { "type": "array", "items": { "$ref": "#/components/schemas/FlowEdgeRow" } },
+                        "buckets": { "type": "array", "items": { "$ref": "#/components/schemas/FlowBucketRow" } },
+                        "coverage": { "$ref": "#/components/schemas/FlowCoverage" },
+                        "attributions": {
+                            "type": "array",
+                            "description": "按对端地址去重的归因结果（顺序稳定）；无命中为 unresolved，多候选为 ambiguous。",
+                            "items": { "$ref": "#/components/schemas/FlowAddressAttribution" }
+                        }
+                    }
+                },
                 "InternalFlowRow": {
                     "type": "object",
                     "description": "一条内网关注会话记录的一个方向（`wist.internal_flow/v1`，独立表，非 60s 窗口）。",
@@ -390,6 +536,42 @@ pub fn evidence(base_url: Option<&str>) -> Value {
                         "401": error_response("令牌缺失 / 过期 / 被撤销"),
                         "404": error_response("该客户没有流数据或调用方无流量读权限"),
                         "502": error_response("证据服务不可用（`field_upstream_failed`）")
+                    }
+                }
+            },
+            "/api/flows/aggregate/attributed": {
+                "get": {
+                    "summary": "流量拓扑聚合 + 对端地址云网络归因",
+                    "description": "参数与 `/api/flows/aggregate` 完全一致（原样交给证据服务校验）；\
+                                   响应在聚合同口径基础上增加 `attributions`：按对端地址查 atlas 的\
+                                   `public-addresses?address=` 与 `network-interfaces?private_ip=`，\
+                                   命中唯一为 `exact`、多个为 `ambiguous`、无命中为 `unresolved`。\
+                                   归因是读侧展示口径，不写回 atlas。",
+                    "tags": ["主机流量"],
+                    "parameters": [
+                        { "name": "host_id", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "peer", "in": "query", "required": false, "description": "对端地址：源 / 宿任一侧命中（必须是 IP）。", "schema": { "type": "string" } },
+                        { "name": "direction", "in": "query", "required": false, "schema": { "type": "string", "enum": ["in", "out"] } },
+                        { "name": "protocol", "in": "query", "required": false, "schema": { "type": "string", "enum": ["1", "6", "17", "58"] } },
+                        { "name": "port", "in": "query", "required": false, "description": "端口：源或宿任一侧命中（0..65535）。", "schema": { "type": "string" } },
+                        { "name": "peer_port", "in": "query", "required": false, "description": "对端端口：出站看 dstport、入站看 srcport（0..65535）。", "schema": { "type": "string" } },
+                        { "name": "exclude", "in": "query", "required": false, "description": "逗号分隔的排除地址。", "schema": { "type": "string" } },
+                        { "name": "plane", "in": "query", "required": false, "description": "观测面：`internet`（默认）/ `full`。不支持 `all`。", "schema": { "type": "string", "enum": ["internet", "full"], "default": "internet" } },
+                        { "name": "traffic_role", "in": "query", "required": false, "description": "连接来源（v2 筛选）：`endpoint` / `forwarded` / `unknown`；v1 历史行归 unknown。", "schema": { "type": "string", "enum": ["endpoint", "forwarded", "unknown"] } },
+                        { "name": "instigated_by", "in": "query", "required": false, "description": "发起方（v2 筛选）：`local` / `remote` / `unknown`；v1 历史行归 unknown。", "schema": { "type": "string", "enum": ["local", "remote", "unknown"] } },
+                        { "name": "initiated_direction", "in": "query", "required": false, "description": "发起握手包方向（v2 筛选）：`in` / `out` / `unknown`；v1 历史行归 unknown。", "schema": { "type": "string", "enum": ["in", "out", "unknown"] } },
+                        { "name": "since", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
+                        { "name": "until", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
+                        { "name": "min_bytes", "in": "query", "required": false, "description": "边总字节（in+out）下限；低于它的边只计入 hidden_edges。", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+                        { "name": "limit", "in": "query", "required": false, "description": "Top-N 边数，缺省 200，最大 500。", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 200 } },
+                        { "name": "bucket_seconds", "in": "query", "required": false, "description": "时间桶宽度（秒），缺省 300，范围 60..86400，桶数上限 1000。", "schema": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 300 } }
+                    ],
+                    "responses": {
+                        "200": json_response("带归因的聚合边与时间桶", "FlowAttributedAggregatePage"),
+                        "400": error_response("参数不对（`flow_query_invalid`）"),
+                        "401": error_response("令牌缺失 / 过期 / 被撤销"),
+                        "404": error_response("该客户没有流数据、调用方无流量读权限，或未配置 atlas（`atlas_not_configured`）"),
+                        "502": error_response("证据服务或 atlas 不可用（`field_upstream_failed`）")
                     }
                 }
             },

@@ -2,7 +2,7 @@
 //!
 //! 上游是**进程内真 HTTP**（同一个 axum），不 mock：要验的正是"头有没有真的带上"。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -59,6 +59,17 @@ fn config(base_url: String, mode: AuthMode) -> Config {
         },
         business: Vec::new(),
     }
+}
+
+fn config_with_atlas(base: String, atlas_base: String, token: Option<String>) -> Config {
+    let mut cfg = config(base, AuthMode::Ingress);
+    cfg.atlas = Some(AtlasConfig {
+        base_url: atlas_base,
+        write_roles: Vec::new(),
+        auth_token: token,
+        sink_url: None,
+    });
+    cfg
 }
 
 fn state(config: Config) -> AppState {
@@ -378,6 +389,229 @@ async fn spawn_stub_full(healthz_body: Value, vm_labels: Vec<String>) -> String 
     format!("http://{address}")
 }
 
+#[derive(Debug, Clone)]
+struct SeenRequest {
+    path: String,
+    query: HashMap<String, String>,
+    authorization: Option<String>,
+    evidence_tenant: Option<String>,
+}
+
+fn record_request(
+    captured: &Arc<Mutex<Vec<SeenRequest>>>,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) {
+    captured.lock().unwrap().push(SeenRequest {
+        path: uri.path().to_string(),
+        query: query.clone(),
+        authorization: headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string),
+        evidence_tenant: headers
+            .get("x-evidence-tenant")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string),
+    });
+}
+
+fn split_filter(query: &HashMap<String, String>, name: &str) -> Vec<String> {
+    query
+        .get(name)
+        .map(|value| {
+            value
+                .split(',')
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn eni_fixture(id: &str, ip: &str, vpc: &str, host_id: &str, host_name: &str) -> Value {
+    json!({
+        "resource_id": format!("rid-{id}"),
+        "resource_name": id,
+        "external_ref": id,
+        "cloud_account": "tencent:1300000000",
+        "region": "ap-guangzhou",
+        "status": "available",
+        "vpc_external_ref": vpc,
+        "network_domain_id": format!("domain-{vpc}"),
+        "subnet_external_ref": format!("subnet-{vpc}"),
+        "network_segment_id": format!("segment-{vpc}"),
+        "network_segment_name": format!("{vpc}-a"),
+        "attached_instance_external_ref": host_id,
+        "attached_host_id": format!("host-{host_id}"),
+        "attached_host_name": host_name,
+        "private_ips": [{ "address": ip, "is_primary": true }],
+        "security_group_ids": ["sg-id-1"],
+        "security_group_names": ["allow-web"]
+    })
+}
+
+fn public_address_fixture(id: &str, address: &str, eni_id: &str, private_ip: &str) -> Value {
+    json!({
+        "resource_id": format!("rid-{id}"),
+        "resource_name": address,
+        "address": address,
+        "address_kind": "eip",
+        "address_family": "ipv4",
+        "cloud_account": "tencent:1300000000",
+        "region": "ap-guangzhou",
+        "provider": "tencent",
+        "reported_status": "bind",
+        "binding": {
+            "target_resource_type": "network_interface",
+            "target_resource_id": format!("rid-{eni_id}"),
+            "target_external_ref": eni_id,
+            "target_private_address": private_ip
+        }
+    })
+}
+
+/// 证据聚合 + atlas V2 过滤接口的真实 HTTP 桩：按过滤条件返回固定夹具，并记下收到的请求。
+async fn spawn_attribution_stub(
+    edges: Value,
+    public_addresses: Vec<Value>,
+    network_interfaces: Vec<Value>,
+) -> (String, Arc<Mutex<Vec<SeenRequest>>>) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+
+    let aggregate_captured = captured.clone();
+    let aggregate = Router::new().route(
+        "/internal/flows/aggregate",
+        get(
+            move |uri: axum::http::Uri,
+                  headers: HeaderMap,
+                  Query(query): Query<HashMap<String, String>>| {
+                let captured = aggregate_captured.clone();
+                let edges = edges.clone();
+                async move {
+                    record_request(&captured, &uri, &headers, &query);
+                    axum::Json(json!({
+                        "plane": "full",
+                        "total_edges": edges.as_array().map(|items| items.len()).unwrap_or(0),
+                        "hidden_edges": 0,
+                        "truncated": false,
+                        "edges": edges,
+                        "buckets": [],
+                        "coverage": { "truncated_windows": 0, "partial_windows": 0 }
+                    }))
+                }
+            },
+        ),
+    );
+
+    let public_captured = captured.clone();
+    let public_items = public_addresses;
+    let network_captured = captured.clone();
+    let network_items = network_interfaces;
+
+    let app = aggregate
+        .route(
+            "/api/v2/public-addresses",
+            get(
+                move |uri: axum::http::Uri,
+                      headers: HeaderMap,
+                      Query(query): Query<HashMap<String, String>>| {
+                    let captured = public_captured.clone();
+                    let items = public_items.clone();
+                    async move {
+                        record_request(&captured, &uri, &headers, &query);
+                        let requested: BTreeSet<String> =
+                            split_filter(&query, "address").into_iter().collect();
+                        let filtered: Vec<Value> = items
+                            .into_iter()
+                            .filter(|item| {
+                                item["address"]
+                                    .as_str()
+                                    .is_some_and(|address| requested.contains(address))
+                            })
+                            .collect();
+                        axum::Json(json!({
+                            "status": "ok",
+                            "data": { "items": filtered, "next_cursor": null }
+                        }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v2/network-interfaces",
+            get(
+                move |uri: axum::http::Uri,
+                      headers: HeaderMap,
+                      Query(query): Query<HashMap<String, String>>| {
+                    let captured = network_captured.clone();
+                    let items = network_items.clone();
+                    async move {
+                        record_request(&captured, &uri, &headers, &query);
+                        let requested: BTreeSet<String> =
+                            split_filter(&query, "private_ip").into_iter().collect();
+                        let filtered: Vec<Value> = items
+                            .into_iter()
+                            .filter(|item| {
+                                item["private_ips"].as_array().is_some_and(|ips| {
+                                    ips.iter().any(|ip| {
+                                        ip["address"]
+                                            .as_str()
+                                            .is_some_and(|address| requested.contains(address))
+                                    })
+                                })
+                            })
+                            .collect();
+                        axum::Json(json!({
+                            "status": "ok",
+                            "data": { "items": filtered, "next_cursor": null }
+                        }))
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let address = listener.local_addr().expect("stub addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}"), captured)
+}
+
+fn flow_edge(peer_addr: &str) -> Value {
+    json!({
+        "host_id": "host-a",
+        "host_name": "app-1",
+        "peer_addr": peer_addr,
+        "protocol": "6",
+        "peer_port": "443",
+        "bytes_in": 10,
+        "bytes_out": 20,
+        "packets_in": 1,
+        "packets_out": 2,
+        "windows_in": 1,
+        "windows_out": 1,
+        "first_seen": "2026-12-22T00:00:00Z",
+        "last_seen": "2026-12-22T00:05:00Z",
+        "initiator": "unknown"
+    })
+}
+
+async fn spawn_router(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let address = listener.local_addr().expect("stub addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}")
+}
+
 async fn call(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let response = app.clone().oneshot(request).await.expect("oneshot");
     let status = response.status();
@@ -600,6 +834,276 @@ async fn flow_queries_reach_the_evidence_read_port() {
 }
 
 #[tokio::test]
+async fn flow_attribution_classifies_exact_ambiguous_unresolved_and_enriches_public_bindings() {
+    let edges = json!([
+        flow_edge("10.0.0.1"),
+        flow_edge("10.0.0.2"),
+        flow_edge("203.0.113.5"),
+        flow_edge("10.9.9.9"),
+        flow_edge("not-an-ip"),
+    ]);
+    let interfaces = vec![
+        eni_fixture("eni-1", "10.0.0.1", "vpc-1", "ins-1", "node-a"),
+        eni_fixture("eni-2", "10.0.0.2", "vpc-1", "ins-2", "node-b"),
+        eni_fixture("eni-3", "10.0.0.2", "vpc-2", "ins-3", "node-c"),
+    ];
+    let public_addresses = vec![public_address_fixture(
+        "pa-1",
+        "203.0.113.5",
+        "eni-1",
+        "10.0.0.1",
+    )];
+    let (base, captured) = spawn_attribution_stub(edges, public_addresses, interfaces).await;
+    let cfg = config_with_atlas(base.clone(), base, Some("atlas-token".to_string()));
+    let app = api::router(state(cfg));
+
+    let request = Request::builder()
+        .uri("/api/flows/aggregate/attributed?plane=full&limit=10")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["edges"].as_array().unwrap().len(), 5);
+    assert_eq!(body["plane"], "full");
+
+    let attribution = |address: &str| -> Value {
+        body["attributions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing attributions: {body}"))
+            .iter()
+            .find(|item| item["address"] == address)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing attribution for {address}: {body}"))
+    };
+
+    let exact_private = attribution("10.0.0.1");
+    assert_eq!(exact_private["match_kind"], "exact", "{exact_private}");
+    assert_eq!(exact_private["candidate"]["kind"], "network_interface");
+    assert_eq!(exact_private["candidate"]["external_ref"], "eni-1");
+    assert_eq!(exact_private["candidate"]["vpc_external_ref"], "vpc-1");
+    assert_eq!(exact_private["candidate"]["attached_host_name"], "node-a");
+    assert_eq!(
+        exact_private["candidate"]["network_segment_name"],
+        "vpc-1-a"
+    );
+    assert_eq!(
+        exact_private["candidate"]["security_group_names"][0],
+        "allow-web"
+    );
+
+    let ambiguous = attribution("10.0.0.2");
+    assert_eq!(ambiguous["match_kind"], "ambiguous", "{ambiguous}");
+    let candidates = ambiguous["candidates"].as_array().expect("candidates");
+    assert_eq!(candidates.len(), 2, "{ambiguous}");
+    let mut vpcs: Vec<&str> = candidates
+        .iter()
+        .map(|item| item["vpc_external_ref"].as_str().unwrap())
+        .collect();
+    vpcs.sort();
+    assert_eq!(vpcs, vec!["vpc-1", "vpc-2"]);
+
+    let public = attribution("203.0.113.5");
+    assert_eq!(public["match_kind"], "exact", "{public}");
+    assert_eq!(public["candidate"]["kind"], "public_address");
+    assert_eq!(public["candidate"]["address"], "203.0.113.5");
+    assert_eq!(
+        public["candidate"]["binding"]["network_interface"]["external_ref"],
+        "eni-1"
+    );
+    assert_eq!(
+        public["candidate"]["binding"]["network_interface"]["vpc_external_ref"],
+        "vpc-1"
+    );
+
+    for address in ["10.9.9.9", "not-an-ip"] {
+        let unresolved = attribution(address);
+        assert_eq!(unresolved["match_kind"], "unresolved", "{unresolved}");
+        assert!(unresolved.get("candidate").is_none(), "{unresolved}");
+        assert!(unresolved.get("candidates").is_none(), "{unresolved}");
+    }
+
+    let seen = captured.lock().unwrap();
+    let evidence_requests: Vec<&SeenRequest> = seen
+        .iter()
+        .filter(|item| item.path == "/internal/flows/aggregate")
+        .collect();
+    assert_eq!(evidence_requests.len(), 1);
+    assert_eq!(
+        evidence_requests[0].evidence_tenant.as_deref(),
+        Some("t-001")
+    );
+    assert_eq!(
+        evidence_requests[0].query.get("plane").map(String::as_str),
+        Some("full")
+    );
+    assert_eq!(
+        evidence_requests[0].query.get("limit").map(String::as_str),
+        Some("10")
+    );
+
+    let atlas_requests: Vec<&SeenRequest> = seen
+        .iter()
+        .filter(|item| item.path.starts_with("/api/v2/"))
+        .collect();
+    assert_eq!(atlas_requests.len(), 2, "{atlas_requests:?}");
+    for request in &atlas_requests {
+        assert_eq!(request.authorization.as_deref(), Some("Bearer atlas-token"));
+        assert_eq!(
+            request.query.get("tenant").map(String::as_str),
+            Some("t-001")
+        );
+        assert_eq!(request.query.get("limit").map(String::as_str), Some("500"));
+    }
+    let public_request = atlas_requests
+        .iter()
+        .find(|item| item.path == "/api/v2/public-addresses")
+        .expect("public-addresses request");
+    let addresses = split_filter(&public_request.query, "address");
+    assert!(addresses.contains(&"203.0.113.5".to_string()));
+    assert!(!addresses.contains(&"not-an-ip".to_string()));
+    let network_request = atlas_requests
+        .iter()
+        .find(|item| item.path == "/api/v2/network-interfaces")
+        .expect("network-interfaces request");
+    let private_ips = split_filter(&network_request.query, "private_ip");
+    assert!(private_ips.contains(&"10.0.0.1".to_string()));
+    assert!(private_ips.contains(&"203.0.113.5".to_string()));
+    assert!(!private_ips.contains(&"not-an-ip".to_string()));
+}
+
+#[tokio::test]
+async fn flow_attribution_chunks_atlas_ip_filters() {
+    let edges = Value::Array(
+        (0..201)
+            .map(|index| flow_edge(&format!("10.1.{}.{}", index / 250, index % 250 + 1)))
+            .collect(),
+    );
+    let (base, captured) = spawn_attribution_stub(edges, Vec::new(), Vec::new()).await;
+    let cfg = config_with_atlas(base.clone(), base, None);
+    let app = api::router(state(cfg));
+
+    let request = Request::builder()
+        .uri("/api/flows/aggregate/attributed")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["attributions"].as_array().unwrap().len(), 201);
+    assert!(
+        body["attributions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["match_kind"] == "unresolved")
+    );
+
+    let seen = captured.lock().unwrap();
+    let public_requests: Vec<&SeenRequest> = seen
+        .iter()
+        .filter(|item| item.path == "/api/v2/public-addresses")
+        .collect();
+    let network_requests: Vec<&SeenRequest> = seen
+        .iter()
+        .filter(|item| item.path == "/api/v2/network-interfaces")
+        .collect();
+    assert_eq!(public_requests.len(), 2, "201 个地址按 200 分两批");
+    assert_eq!(network_requests.len(), 2);
+    for request in public_requests {
+        assert!(split_filter(&request.query, "address").len() <= 200);
+    }
+    for request in network_requests {
+        assert!(split_filter(&request.query, "private_ip").len() <= 200);
+    }
+}
+
+#[tokio::test]
+async fn flow_attribution_requires_atlas_and_passes_through_evidence_errors() {
+    // 没配 atlas：明确 404，不先去打证据服务。
+    let (base, captured) = spawn_attribution_stub(
+        Value::Array(vec![flow_edge("10.0.0.1")]),
+        Vec::new(),
+        Vec::new(),
+    )
+    .await;
+    let app = api::router(state(config(base, AuthMode::Ingress)));
+    let request = Request::builder()
+        .uri("/api/flows/aggregate/attributed")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "atlas_not_configured");
+    assert!(captured.lock().unwrap().is_empty());
+
+    // 证据服务的 400 原样透传，不被 BFF 当成 502。
+    let error_stub = spawn_router(Router::new().route(
+        "/internal/flows/aggregate",
+        get(|| async {
+            (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({
+                    "error": { "code": "flow_query_invalid", "message": "bad filter" }
+                })),
+            )
+        }),
+    ))
+    .await;
+    let app = api::router(state(config_with_atlas(
+        error_stub.clone(),
+        error_stub,
+        Some("atlas-token".to_string()),
+    )));
+    let request = Request::builder()
+        .uri("/api/flows/aggregate/attributed?plane=bad")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "flow_query_invalid");
+
+    // atlas 自己的错误变成 502（归因是必需输出，不静默降级成 unresolved）。
+    let atlas_error_stub = spawn_router(
+        Router::new()
+            .route(
+                "/internal/flows/aggregate",
+                get(|| async {
+                    axum::Json(json!({
+                        "plane": "internet",
+                        "total_edges": 1,
+                        "hidden_edges": 0,
+                        "truncated": false,
+                        "edges": [flow_edge("10.0.0.1")],
+                        "buckets": [],
+                        "coverage": { "truncated_windows": 0, "partial_windows": 0 }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v2/public-addresses",
+                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            ),
+    )
+    .await;
+    let app = api::router(state(config_with_atlas(
+        atlas_error_stub.clone(),
+        atlas_error_stub,
+        Some("atlas-token".to_string()),
+    )));
+    let request = Request::builder()
+        .uri("/api/flows/aggregate/attributed")
+        .header("x-console-operator", "zhangsan")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "field_upstream_failed");
+}
+
+#[tokio::test]
 async fn missing_operator_header_is_401() {
     let base = spawn_stub().await;
     let app = api::router(state(config(base, AuthMode::Ingress)));
@@ -703,6 +1207,7 @@ async fn evidence_openapi_describes_the_browser_facing_read_surface() {
         "/api/flows",
         "/api/flows/peers",
         "/api/flows/aggregate",
+        "/api/flows/aggregate/attributed",
         "/api/flows/internal",
     ] {
         assert!(body["paths"].get(path).is_some(), "missing {path}: {body}");
@@ -797,6 +1302,42 @@ async fn evidence_openapi_describes_the_browser_facing_read_surface() {
         body["paths"]["/api/flows/aggregate"]["get"]["responses"]["200"]["content"]["application/json"]
             ["schema"]["$ref"],
         "#/components/schemas/FlowAggregatePage"
+    );
+    // 归因端点：参数与聚合一致，响应是带 attributions 的完整对象。
+    let attributed_params = params("/api/flows/aggregate/attributed");
+    for name in ["min_bytes", "limit", "bucket_seconds", "plane", "peer_port"] {
+        assert!(
+            attributed_params.iter().any(|item| item["name"] == name),
+            "missing attributed parameter {name}"
+        );
+    }
+    assert_eq!(
+        body["paths"]["/api/flows/aggregate/attributed"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/FlowAttributedAggregatePage"
+    );
+    for schema in [
+        "FlowAttributedAggregatePage",
+        "FlowAddressAttribution",
+        "FlowAddressAttributionExact",
+        "FlowAddressAttributionAmbiguous",
+        "FlowAddressAttributionUnresolved",
+        "AttributionCandidate",
+        "AttributionNetworkInterface",
+        "AttributionPublicAddress",
+        "AttributionPublicAddressBinding",
+    ] {
+        assert!(
+            body["components"]["schemas"].get(schema).is_some(),
+            "missing schema {schema}"
+        );
+    }
+    assert!(
+        body["components"]["schemas"]["Error"]["properties"]["error"]["properties"]["code"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "atlas_not_configured")
     );
     assert_eq!(
         body["paths"]["/api/evidence/{cmd_id}:presign"]["post"]["responses"]["200"]["content"]["application/json"]
