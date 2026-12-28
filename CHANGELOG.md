@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.16.0 · 2026-12-28
+
+- 数据分发新增 `source = "external-addresses"`：读取 atlas `/api/export/external-addresses`，
+  按客户推送 `kind = "external-addresses"` 的客户外部地址快照到中心（供暴露面评估与灯塔许可下发）。
+
 ## 0.15.0 · 2026-12-22
 
 - **新增流量聚合对端地址归因** `GET /api/flows/aggregate/attributed`：参数与
