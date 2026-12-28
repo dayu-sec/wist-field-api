@@ -2809,7 +2809,7 @@ dependencies = [
  "tokio-rustls",
  "tower",
  "wist-auth",
- "wist-pki",
+ "wist-pki 0.1.2",
  "x509-parser",
 ]
 
@@ -2836,7 +2836,7 @@ dependencies = [
  "wist-auth",
  "wist-cred-peer",
  "wist-metrics",
- "wist-pki",
+ "wist-pki 0.2.1",
 ]
 
 [[package]]
@@ -2855,6 +2855,23 @@ name = "wist-pki"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cecf13b6ba6ce5db8476ad7528497029cd36f5cb14acf553203d333ed5589b2"
+dependencies = [
+ "chrono",
+ "pem",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "time",
+ "x509-parser",
+]
+
+[[package]]
+name = "wist-pki"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4803f0971459a332333e41fbac223a75892a96b81a63814fd6b48bf1ea63308"
 dependencies = [
  "chrono",
  "pem",

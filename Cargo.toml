@@ -29,7 +29,7 @@ wist-auth = { version = "0.4", features = ["credential", "signing", "trust-bundl
 # 读侧手写名字曾经让整页静默空白（见该 crate 的 names 模块说明）。
 wist-metrics = "0.23"
 # 凭据 listener 的 mTLS 握手（与 wist-cred-peer / wist-gwlinkd 同一份实现）。
-wist-pki = "0.1.2"
+wist-pki = "0.2.1"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 hex = "0.4"
 # 配置里的 `${SEC_...}`：与其它服务同口径（env 优先，其次 `.galaxy/sec_value.yml`）。
