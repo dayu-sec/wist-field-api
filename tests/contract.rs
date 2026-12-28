@@ -2747,6 +2747,7 @@ async fn spawn_distribution_stubs() -> (String, String, Arc<Mutex<Vec<Value>>>) 
     let atlas = Router::new()
         .route("/api/secure-access-units/export", get(dist_source_get))
         .route("/api/export/ztna/asset-model", get(dist_source_get))
+        .route("/api/export/external-addresses", get(dist_source_get))
         .with_state(DistCapture(captured.clone()));
     let center = Router::new()
         .route(
@@ -2795,6 +2796,13 @@ async fn distribution_run_pushes_atlas_exports_to_center_snapshots() {
                 snapshot_base_url: center_base.clone(),
                 token: "center-secret".to_string(),
             },
+            DistributionTarget {
+                id: "center-external-addresses".to_string(),
+                source: DistributionSource::ExternalAddresses,
+                kind: "external-addresses".to_string(),
+                snapshot_base_url: center_base.clone(),
+                token: "center-secret".to_string(),
+            },
         ],
     };
     let app = api::router(state(cfg));
@@ -2814,7 +2822,7 @@ async fn distribution_run_pushes_atlas_exports_to_center_snapshots() {
     assert_eq!(record["subject"], "zhangsan", "{body}");
     assert_eq!(record["ok"], true, "{body}");
     let results = record["results"].as_array().expect("results");
-    assert_eq!(results.len(), 4, "{body}");
+    assert_eq!(results.len(), 6, "{body}");
     assert!(results.iter().all(|result| result["ok"] == true), "{body}");
 
     // 历史可查 + 落盘；配置概览不回显 token。
@@ -2826,7 +2834,7 @@ async fn distribution_run_pushes_atlas_exports_to_center_snapshots() {
     assert_eq!(history["records"][0]["trigger"], "manual");
     assert_eq!(
         history["records"][0]["results"].as_array().unwrap().len(),
-        4
+        6
     );
     assert!(
         history["targets"]
@@ -2843,7 +2851,7 @@ async fn distribution_run_pushes_atlas_exports_to_center_snapshots() {
     let _ = std::fs::remove_dir_all(&history_dir);
 
     let events = captured.lock().unwrap().clone();
-    assert_eq!(events.len(), 8, "4 source GETs + 4 center PUTs");
+    assert_eq!(events.len(), 12, "6 source GETs + 6 center PUTs");
     let atlas_gets: Vec<&Value> = events
         .iter()
         .filter(|event| event["side"] == "atlas")
@@ -2852,8 +2860,8 @@ async fn distribution_run_pushes_atlas_exports_to_center_snapshots() {
         .iter()
         .filter(|event| event["side"] == "center")
         .collect();
-    assert_eq!(atlas_gets.len(), 4);
-    assert_eq!(center_puts.len(), 4);
+    assert_eq!(atlas_gets.len(), 6);
+    assert_eq!(center_puts.len(), 6);
     assert!(
         atlas_gets
             .iter()
@@ -2869,6 +2877,11 @@ async fn distribution_run_pushes_atlas_exports_to_center_snapshots() {
         atlas_gets
             .iter()
             .any(|event| event["path"] == "/api/export/ztna/asset-model")
+    );
+    assert!(
+        atlas_gets
+            .iter()
+            .any(|event| event["path"] == "/api/export/external-addresses")
     );
     for tenant in ["c-a", "c-b"] {
         assert!(
@@ -2902,6 +2915,11 @@ async fn distribution_run_pushes_atlas_exports_to_center_snapshots() {
         center_puts
             .iter()
             .any(|event| event["kind"] == "ztna-asset-model")
+    );
+    assert!(
+        center_puts
+            .iter()
+            .any(|event| event["kind"] == "external-addresses")
     );
 }
 

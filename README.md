@@ -132,14 +132,16 @@ interval_secs = 300
 
 [[targets]]
 id                = "center-secure-access"
-source            = "secure-access-units"   # 或 ztna-asset-model
+source            = "secure-access-units"   # 或 ztna-asset-model / external-addresses
 kind              = "secure-access-units"
 snapshot_base_url = "https://center.internal:3105"
 token             = "${SEC_CENTER_API_TOKEN}"
 ```
 
 - `source` 是闭集：`secure-access-units` 读 atlas `/api/secure-access-units/export`，
-  `ztna-asset-model` 读 atlas `/api/export/ztna/asset-model`；
+  `ztna-asset-model` 读 atlas `/api/export/ztna/asset-model`，
+  `external-addresses` 读 atlas `/api/export/external-addresses`（客户外部地址快照，
+  `kind = "external-addresses"`）；
 - 租户取自 `[evidence].allowed_tenants`（单客户站点取 `default_tenant`），每个客户各推一份；
 - 启动时立即跑一轮，之后按 `interval_secs`（默认 300）周期执行；`POST /api/distribution/run` 可手动触发；
 - 每轮结果写入历史（默认跟凭据状态表同目录的 `distribution-history.json`，可用 `distribution.toml` 的 `history_path` 覆盖）；

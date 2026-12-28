@@ -232,6 +232,8 @@ pub enum DistributionSource {
     SecureAccessUnits,
     /// atlas ZTNA 资产模型快照：`GET /api/export/ztna/asset-model`。
     ZtnaAssetModel,
+    /// atlas 客户外部地址快照：`GET /api/export/external-addresses`。
+    ExternalAddresses,
 }
 
 impl DistributionSource {
@@ -239,6 +241,7 @@ impl DistributionSource {
         match self {
             Self::SecureAccessUnits => "secure-access-units",
             Self::ZtnaAssetModel => "ztna-asset-model",
+            Self::ExternalAddresses => "external-addresses",
         }
     }
 
@@ -247,6 +250,7 @@ impl DistributionSource {
         match self {
             Self::SecureAccessUnits => "/api/secure-access-units/export",
             Self::ZtnaAssetModel => "/api/export/ztna/asset-model",
+            Self::ExternalAddresses => "/api/export/external-addresses",
         }
     }
 }
@@ -882,8 +886,9 @@ fn resolve_distribution(
         let source = match expand(env, &target.source)?.trim() {
             "secure-access-units" => DistributionSource::SecureAccessUnits,
             "ztna-asset-model" => DistributionSource::ZtnaAssetModel,
+            "external-addresses" => DistributionSource::ExternalAddresses,
             other => bail!(
-                "distribution.targets[{id:?}].source must be secure-access-units|ztna-asset-model, got {other:?}"
+                "distribution.targets[{id:?}].source must be secure-access-units|ztna-asset-model|external-addresses, got {other:?}"
             ),
         };
         let kind = expand(env, &target.kind)?.trim().to_string();
@@ -1367,6 +1372,31 @@ mod tests {
             .expect("distribution file should load");
         assert_eq!(loaded.interval_secs, 60);
         assert_eq!(loaded.targets[0].source, DistributionSource::ZtnaAssetModel);
+
+        std::fs::write(
+            dir.join("distribution.toml"),
+            r#"
+            interval_secs = 60
+            [[targets]]
+            id = "center-external"
+            source = "external-addresses"
+            kind = "external-addresses"
+            snapshot_base_url = "http://center:3105"
+            token = "tok"
+            "#,
+        )
+        .expect("external addresses distribution config");
+        let loaded = load_distribution_config(&main_path, Some(&atlas), None, &EnvDict::new())
+            .expect("external addresses distribution should load");
+        assert_eq!(
+            loaded.targets[0].source,
+            DistributionSource::ExternalAddresses
+        );
+        assert_eq!(loaded.targets[0].kind, "external-addresses");
+        assert_eq!(
+            loaded.targets[0].source.atlas_path(),
+            "/api/export/external-addresses"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

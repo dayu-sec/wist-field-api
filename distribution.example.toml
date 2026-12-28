@@ -19,8 +19,18 @@ interval_secs = 300
 id = "center-secure-access"
 # 闭集：secure-access-units（atlas /api/secure-access-units/export）
 #       ztna-asset-model（atlas /api/export/ztna/asset-model）
+#       external-addresses（atlas /api/export/external-addresses）
 source = "secure-access-units"
 kind = "secure-access-units"
 snapshot_base_url = "https://center.internal:3105"
 # 中心 admin / api 角色 Bearer 令牌；只写 ${SEC_...}
 token = "${SEC_CENTER_API_TOKEN}"
+
+# 客户外部地址快照（exposure-reachability-lighthouse.md §18.2）：按客户推送到中心快照
+# kind=external-addresses，供 Center 随灯塔许可下发与暴露面评估使用。
+# [[targets]]
+# id = "center-external-addresses"
+# source = "external-addresses"
+# kind = "external-addresses"
+# snapshot_base_url = "https://center.internal:3105"
+# token = "${SEC_CENTER_API_TOKEN}"
